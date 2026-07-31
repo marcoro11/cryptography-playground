@@ -58,6 +58,27 @@ const signaturesStages = [
   { key: "valid", label: "VALID", caption: "Untampered" },
 ];
 
+const aesSBox = [
+  0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+  0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+  0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+  0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+  0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+  0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+  0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+  0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+  0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+  0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+  0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+  0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+  0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+  0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+  0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+  0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+];
+
+const aesRoundKey = [0x60,0x3d,0xeb,0x10,0x15,0xca,0x71,0xbe,0x2b,0x73,0xae,0xf0,0x85,0x7d,0x77,0x81];
+
 function bytesToHex(buffer: ArrayBuffer) {
   return Array.from(new Uint8Array(buffer))
     .map((byte) => byte.toString(16).padStart(2, "0"))
@@ -69,10 +90,11 @@ async function digest(value: string) {
   return bytesToHex(await crypto.subtle.digest("SHA-256", bytes));
 }
 
-async function doubleDigest(value: string) {
+async function doubleDigestTrace(value: string) {
   const bytes = new TextEncoder().encode(value);
   const firstPass = await crypto.subtle.digest("SHA-256", bytes);
-  return bytesToHex(await crypto.subtle.digest("SHA-256", firstPass));
+  const secondPass = await crypto.subtle.digest("SHA-256", firstPass);
+  return { first: bytesToHex(firstPass), second: bytesToHex(secondPass) };
 }
 
 function shortHex(value: string, size = 16) {
@@ -85,6 +107,96 @@ function bytePreview(value: string) {
     .slice(0, 12)
     .map((byte) => byte.toString(16).padStart(2, "0"))
     .join(" ");
+}
+
+function hex(value: number) {
+  return value.toString(16).padStart(2, "0");
+}
+
+function gfMul(a: number, b: number) {
+  let result = 0;
+  let left = a;
+  let right = b;
+  while (right) {
+    if (right & 1) result ^= left;
+    left = (left << 1) ^ (left & 0x80 ? 0x11b : 0);
+    right >>= 1;
+  }
+  return result & 0xff;
+}
+
+function shiftRows(state: number[]) {
+  const output = [...state];
+  for (let row = 0; row < 4; row++) {
+    for (let column = 0; column < 4; column++) {
+      output[row + 4 * column] = state[row + 4 * ((column + row) % 4)];
+    }
+  }
+  return output;
+}
+
+function mixColumns(state: number[]) {
+  const output = [...state];
+  for (let column = 0; column < 4; column++) {
+    const offset = column * 4;
+    const [a, b, c, d] = state.slice(offset, offset + 4);
+    output[offset] = gfMul(a, 2) ^ gfMul(b, 3) ^ c ^ d;
+    output[offset + 1] = a ^ gfMul(b, 2) ^ gfMul(c, 3) ^ d;
+    output[offset + 2] = a ^ b ^ gfMul(c, 2) ^ gfMul(d, 3);
+    output[offset + 3] = gfMul(a, 3) ^ b ^ c ^ gfMul(d, 2);
+  }
+  return output;
+}
+
+function DeepDive({
+  step,
+  title,
+  explanation,
+  formula,
+  input,
+  output,
+}: {
+  step: string;
+  title: string;
+  explanation: string;
+  formula: string;
+  input?: string;
+  output?: string;
+}) {
+  return (
+    <div className="deep-dive">
+      <div className="deep-heading">
+        <span>{step}</span>
+        <div><small>WHAT IS HAPPENING</small><h3>{title}</h3></div>
+      </div>
+      <p>{explanation}</p>
+      <div className="formula"><span>OPERATION</span><code>{formula}</code></div>
+      {(input || output) && (
+        <div className="before-after">
+          <div><span>IN</span><code>{input || "—"}</code></div>
+          <b>→</b>
+          <div><span>OUT</span><code>{output || "—"}</code></div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CharacterBytes({ value }: { value: string }) {
+  return (
+    <div className="character-bytes" aria-label="Characters converted to UTF-8 bytes">
+      {Array.from(value).slice(0, 10).map((character, index) => {
+        const byte = new TextEncoder().encode(character)[0];
+        return (
+          <div key={`${character}-${index}`}>
+            <strong>{character === " " ? "␠" : character}</strong>
+            <code>{hex(byte)}</code>
+            <small>{byte.toString(2).padStart(8, "0")}</small>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function Pipeline({
@@ -166,7 +278,7 @@ function Controls({
         RESET
       </button>
       <span className="step-readout">
-        STEP {String(active + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
+        STEP {String(active + 1).padStart(2, "0")} / {String(total).padStart(2, "0")} · AUTO 1.9s
       </span>
     </div>
   );
@@ -186,7 +298,7 @@ function useAnimation(total: number) {
         }
         return current + 1;
       });
-    }, 740);
+    }, 1900);
     return () => window.clearInterval(timer);
   }, [running, total]);
 
@@ -226,6 +338,51 @@ function ShaLab() {
     "a b c d e f g h  ⟲  Ch  Maj  Σ₀  Σ₁",
     hash,
   ][animation.active];
+  const firstByte = new TextEncoder().encode(input)[0] ?? 0;
+  const shaDeep = [
+    {
+      title: "Read the exact message",
+      explanation: "SHA-256 does not understand words. It receives an exact sequence of bytes, so capitalization, spaces, and punctuation all matter.",
+      formula: `text = ${JSON.stringify(input || "")}`,
+      input: input || "empty string",
+      output: `${new TextEncoder().encode(input).length} UTF-8 byte(s)`,
+    },
+    {
+      title: "Encode every character as bytes",
+      explanation: "UTF-8 maps each character to one or more 8-bit values. For ordinary ASCII, one character becomes one byte.",
+      formula: `'${input[0] || "∅"}' → 0x${hex(firstByte)} → ${firstByte.toString(2).padStart(8, "0")}`,
+      input: input.slice(0, 10) || "∅",
+      output: bytePreview(input) || "no bytes",
+    },
+    {
+      title: "Append a 1 bit, zeroes, and the length",
+      explanation: "Padding makes the message exactly 64 bits short of a 512-bit boundary. The final 64 bits store the original bit length.",
+      formula: `L=${new TextEncoder().encode(input).length * 8};  message ∥ 1 ∥ 0…0 ∥ uint64(L)`,
+      input: `${new TextEncoder().encode(input).length * 8} message bits`,
+      output: `${Math.max(1, Math.ceil((new TextEncoder().encode(input).length + 9) / 64))} × 512-bit block(s)`,
+    },
+    {
+      title: "Expand 16 words into 64",
+      explanation: "Each 512-bit block begins as sixteen 32-bit words. Rotations, shifts, XOR, and addition derive forty-eight more words so every input region influences many rounds.",
+      formula: "W[t] = σ₁(W[t−2]) + W[t−7] + σ₀(W[t−15]) + W[t−16] mod 2³²",
+      input: "W[0] … W[15]",
+      output: "W[0] … W[63]",
+    },
+    {
+      title: "Mix eight 32-bit working registers",
+      explanation: "For 64 rounds, Ch selects bits, Maj votes between bits, and rotated sums move influence through registers a–h. Addition wraps at 32 bits.",
+      formula: "T₁ = h + Σ₁(e) + Ch(e,f,g) + K[t] + W[t];  T₂ = Σ₀(a) + Maj(a,b,c)",
+      input: "a b c d e f g h + K[t] + W[t]",
+      output: "new a b c d e f g h",
+    },
+    {
+      title: "Join eight final 32-bit words",
+      explanation: "The final register values are added to the initial hash state and concatenated. The result is always 256 bits, regardless of input length.",
+      formula: "H₀ ∥ H₁ ∥ H₂ ∥ H₃ ∥ H₄ ∥ H₅ ∥ H₆ ∥ H₇",
+      input: "8 × 32-bit final state words",
+      output: shortHex(hash, 24),
+    },
+  ][animation.active];
 
   return (
     <section className="lab-panel">
@@ -258,6 +415,11 @@ function ShaLab() {
         </div>
       </div>
       <Pipeline stages={shaStages} active={animation.active} />
+      <DeepDive
+        step={`STEP ${String(animation.active + 1).padStart(2, "0")}`}
+        {...shaDeep}
+      />
+      {animation.active <= 2 && <CharacterBytes value={input} />}
       <div className="inspection-grid">
         <div className="inspection-card code-card">
           <span className="card-label">LIVE STATE / {shaStages[animation.active].label}</span>
@@ -284,10 +446,59 @@ function ShaLab() {
 function AesLab() {
   const animation = useAnimation(aesStages.length);
   const [message, setMessage] = useState("meet at 22:00");
-  const matrix = useMemo(() => {
-    const seed = Array.from(new TextEncoder().encode(message.padEnd(16, " "))).slice(0, 16);
-    return seed.map((value, index) => (value ^ ((animation.active + 1) * 37 + index * 13)) & 255);
-  }, [message, animation.active]);
+  const aesTrace = useMemo(() => {
+    const input = Array.from(new TextEncoder().encode(message.padEnd(16, " "))).slice(0, 16);
+    const addKey = input.map((value, index) => value ^ aesRoundKey[index]);
+    const substituted = addKey.map((value) => aesSBox[value]);
+    const shifted = shiftRows(substituted);
+    const mixed = mixColumns(shifted);
+    return [input, addKey, substituted, shifted, mixed, mixed];
+  }, [message]);
+  const matrix = aesTrace[animation.active];
+  const aesDeep = [
+    {
+      title: "Arrange 16 bytes as a state",
+      explanation: "AES works on 128-bit blocks. Sixteen plaintext bytes fill a 4×4 state matrix column by column; longer messages are split into more blocks by a secure mode.",
+      formula: "state[row, col] = plaintext[4 × col + row]",
+      input: message.slice(0, 16),
+      output: aesTrace[0].map(hex).join(" "),
+    },
+    {
+      title: "Expand the key, then XOR a round key",
+      explanation: "AES-256 expands one 32-byte key into fifteen 16-byte round keys. XOR is reversible: combining the same round key again recovers the prior state.",
+      formula: `${hex(aesTrace[0][0])} XOR ${hex(aesRoundKey[0])} = ${hex(aesTrace[1][0])}`,
+      input: `state[0] = 0x${hex(aesTrace[0][0])}`,
+      output: `state[0] = 0x${hex(aesTrace[1][0])}`,
+    },
+    {
+      title: "Replace each byte through the S-box",
+      explanation: "The fixed nonlinear substitution table breaks simple algebraic patterns. Every input byte selects exactly one different output byte.",
+      formula: `S-box[0x${hex(aesTrace[1][0])}] = 0x${hex(aesTrace[2][0])}`,
+      input: `first byte 0x${hex(aesTrace[1][0])}`,
+      output: `substituted 0x${hex(aesTrace[2][0])}`,
+    },
+    {
+      title: "Rotate each row by its row number",
+      explanation: "Row 0 stays still; rows 1, 2, and 3 rotate left by 1, 2, and 3 positions. Bytes move between columns without changing their values.",
+      formula: "row r → rotateLeft(row r, r)",
+      input: aesTrace[2].map(hex).join(" "),
+      output: aesTrace[3].map(hex).join(" "),
+    },
+    {
+      title: "Mix each four-byte column",
+      explanation: "Finite-field multiplication combines all four bytes in a column. A one-byte change now affects the whole column—this is diffusion.",
+      formula: `out₀ = (02·${hex(aesTrace[3][0])}) ⊕ (03·${hex(aesTrace[3][1])}) ⊕ ${hex(aesTrace[3][2])} ⊕ ${hex(aesTrace[3][3])}`,
+      input: aesTrace[3].slice(0, 4).map(hex).join(" "),
+      output: aesTrace[4].slice(0, 4).map(hex).join(" "),
+    },
+    {
+      title: "Repeat, then emit ciphertext",
+      explanation: "AES-256 performs fourteen rounds. The final round omits MixColumns. A real application also uses a mode such as GCM with a unique nonce and authentication tag.",
+      formula: "13 full rounds + final(SubBytes, ShiftRows, AddRoundKey)",
+      input: "128-bit state + final round key",
+      output: "128-bit ciphertext block",
+    },
+  ][animation.active];
 
   return (
     <section className="lab-panel">
@@ -306,19 +517,21 @@ function AesLab() {
         <div className="metric"><span>ROUNDS</span><strong>14</strong></div>
       </div>
       <Pipeline stages={aesStages} active={animation.active} accent="cyan" />
+      <DeepDive step={`ROUND VIEW / ${animation.active + 1}`} {...aesDeep} />
       <div className="cipher-stage">
         <div>
-          <span className="card-label">STATE MATRIX / ROUND {animation.active * 3}</span>
+          <span className="card-label">LIVE 4×4 STATE / COLUMN-MAJOR</span>
           <div className="byte-matrix">
             {matrix.map((value, index) => <code key={index}>{value.toString(16).padStart(2, "0")}</code>)}
           </div>
         </div>
         <div className="round-log">
           <span className="card-label">TRANSFORMATION LOG</span>
-          <p className={animation.active >= 1 ? "done" : ""}>01 · derive independent round keys</p>
-          <p className={animation.active >= 2 ? "done" : ""}>02 · replace bytes through nonlinear S-box</p>
-          <p className={animation.active >= 3 ? "done" : ""}>03 · rotate rows to spread influence</p>
-          <p className={animation.active >= 4 ? "done" : ""}>04 · mix columns in GF(2⁸)</p>
+          <p className={animation.active >= 1 ? "done" : ""}>01 · XOR state with round key</p>
+          <p className={animation.active >= 2 ? "done" : ""}>02 · substitute each byte via S-box</p>
+          <p className={animation.active >= 3 ? "done" : ""}>03 · rotate row r left by r slots</p>
+          <p className={animation.active >= 4 ? "done" : ""}>04 · multiply columns in GF(2⁸)</p>
+          <small className="accuracy-note">This matrix traces one learning round. Production AES repeats the exact round structure with all expanded keys.</small>
         </div>
       </div>
       <Controls {...animation} total={aesStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
@@ -377,6 +590,15 @@ function DiffieHellmanLab() {
         <span>BOB COMPUTES Aᵇ mod p</span>
         <p>✓ SHARED SECRET MATCH</p>
       </div>
+      <div className="math-trace">
+        <span className="card-label">FOLLOW THE MODULAR ARITHMETIC</span>
+        <div>
+          <article><small>PUBLIC SETUP</small><code>prime p = {prime}<br />generator g = {generator}</code><p>Everyone—including an eavesdropper—may know these values.</p></article>
+          <article><small>ALICE PUBLISHES</small><code>A = gᵃ mod p<br />A = {generator}^{alice} mod {prime} = {alicePublic}</code><p>The remainder is public; exponent a remains private.</p></article>
+          <article><small>BOB PUBLISHES</small><code>B = gᵇ mod p<br />B = {generator}^{bob} mod {prime} = {bobPublic}</code><p>The remainder is public; exponent b remains private.</p></article>
+          <article><small>SAME DESTINATION</small><code>Bᵃ mod p = {bobPublic}^{alice} mod {prime} = {shared}<br />Aᵇ mod p = {alicePublic}^{bob} mod {prime} = {shared}</code><p>Both equal gᵃᵇ mod p without sending the secret itself.</p></article>
+        </div>
+      </div>
     </section>
   );
 }
@@ -384,6 +606,52 @@ function DiffieHellmanLab() {
 function RsaLab() {
   const animation = useAnimation(signaturesStages.length);
   const [tampered, setTampered] = useState(false);
+  const signatureDeep = [
+    {
+      title: "Freeze the exact message bytes",
+      explanation: "A digital signature covers an exact byte sequence—not its general meaning. Changing 0.25 to 2.50 changes the signed data.",
+      formula: "m = UTF-8('Transfer 0.25 BTC …')",
+      input: "human-readable instruction",
+      output: "exact message bytes",
+    },
+    {
+      title: "Hash the message first",
+      explanation: "Signing a fixed-size digest is efficient and binds the signature to every byte of the message. Any edit produces a different digest.",
+      formula: "z = SHA-256(m)",
+      input: tampered ? "changed message bytes" : "original message bytes",
+      output: tampered ? "H′(m) ≠ original digest" : "32-byte digest z",
+    },
+    {
+      title: "Use the private key to create proof",
+      explanation: "With RSA, a padded digest is raised to private exponent d modulo n. ECDSA instead combines the digest with an elliptic-curve private scalar and a fresh nonce.",
+      formula: "RSA-PSS: s = encode(z, salt)ᵈ mod n",
+      input: "digest z + private key d",
+      output: "signature s",
+    },
+    {
+      title: "Attach the signature, not the secret",
+      explanation: "The signature can travel beside the message. The private key never leaves its owner; only the mathematical proof does.",
+      formula: "signed object = message ∥ algorithm ID ∥ signature",
+      input: "m + s",
+      output: "portable signed payload",
+    },
+    {
+      title: "Recompute using the public key",
+      explanation: "The verifier hashes the received message independently and checks the signature using public exponent e and modulus n.",
+      formula: "verify: decode(sᵉ mod n) ?= SHA-256(received m)",
+      input: "received m + signature s + public key",
+      output: tampered ? "two different digests" : "matching digest values",
+    },
+    {
+      title: tampered ? "Reject the altered message" : "Accept authenticity and integrity",
+      explanation: tampered
+        ? "The signature still describes the old digest, but the edited message produces a new one. Verification fails."
+        : "A match proves that the holder of the private key signed these exact bytes and that they were not changed afterward.",
+      formula: tampered ? "expected digest ≠ received digest → INVALID" : "expected digest = received digest → VALID",
+      input: "verification result",
+      output: tampered ? "REJECT" : "ACCEPT",
+    },
+  ][animation.active];
   return (
     <section className="lab-panel">
       <SectionHeader
@@ -393,6 +661,7 @@ function RsaLab() {
         badge={tampered ? "VERIFICATION FAILED" : "SIGNATURE VALID"}
       />
       <Pipeline stages={signaturesStages} active={animation.active} accent="pink" />
+      <DeepDive step={`SIGNATURE STEP ${animation.active + 1}`} {...signatureDeep} />
       <div className="signature-demo">
         <div className="signed-document">
           <span className="card-label">SIGNED PAYLOAD</span>
@@ -420,6 +689,94 @@ function GpgLab() {
   const animation = useAnimation(gpgStages.length);
   const [mode, setMode] = useState<"encrypt" | "decrypt">("encrypt");
   const stages = mode === "encrypt" ? gpgStages : [...gpgStages].reverse();
+  const encryptDeep = [
+    {
+      title: "Start with literal message bytes",
+      explanation: "OpenPGP packages the message with metadata such as filename and timestamp. Optional signing happens before encryption.",
+      formula: "literal packet = metadata ∥ UTF-8(message)",
+      input: "readable message",
+      output: "OpenPGP literal-data packet",
+    },
+    {
+      title: "Compress repeated structure",
+      explanation: "Compression reduces size and removes visible repetition before encryption. Modern implementations commonly support ZIP, ZLIB, or BZip2.",
+      formula: "C = Compress(literal packet)",
+      input: "literal-data packet",
+      output: "compressed packet C",
+    },
+    {
+      title: "Generate a fresh random session key",
+      explanation: "A cryptographically secure random generator creates a one-message symmetric key. Reusing a key and nonce pair would be dangerous.",
+      formula: "Ksession ← CSPRNG(256 bits)",
+      input: "secure randomness",
+      output: "one-time 256-bit session key",
+    },
+    {
+      title: "Encrypt the message symmetrically",
+      explanation: "A symmetric cipher handles the potentially large message efficiently and adds integrity protection so modifications are detected.",
+      formula: "body = AuthenticatedEncrypt(Ksession, C)",
+      input: "session key + compressed data",
+      output: "encrypted data packet",
+    },
+    {
+      title: "Encrypt only the session key asymmetrically",
+      explanation: "The recipient’s public key wraps the small session key. Only the recipient’s private key can unwrap it; bulk data stays under the faster symmetric cipher.",
+      formula: "wrappedKey = PublicKeyEncrypt(recipientPublicKey, Ksession)",
+      input: "recipient public key + session key",
+      output: "PKESK packet",
+    },
+    {
+      title: "Encode binary packets as portable text",
+      explanation: "ASCII armor uses Base64 plus headers and a checksum. It is encoding—not additional encryption—and survives email and text-only channels.",
+      formula: "armor = Header ∥ Base64(packets) ∥ checksum ∥ Footer",
+      input: "binary OpenPGP packets",
+      output: "-----BEGIN PGP MESSAGE-----",
+    },
+  ];
+  const decryptDeep = [...encryptDeep].reverse().map((item, index) => ({
+    ...item,
+    title: [
+      "Decode the ASCII armor",
+      "Unwrap the session key",
+      "Authenticate and decrypt the body",
+      "Recover the session parameters",
+      "Decompress the literal packet",
+      "Return the original message",
+    ][index],
+    explanation: [
+      "Base64 decoding restores the binary packet stream and checks the armor checksum. No private key is needed yet.",
+      "The recipient’s private key decrypts the PKESK packet, recovering the one-message symmetric key.",
+      "The recovered session key decrypts the data and verifies its integrity tag. A modification stops the process.",
+      "OpenPGP packet metadata identifies the symmetric algorithm and the protected payload format.",
+      "The receiver reverses compression to recover the literal-data packet and its metadata.",
+      "The final literal bytes decode back into the exact original text. If signed, signature verification is a separate step.",
+    ][index],
+    formula: [
+      "packets = Base64Decode(armor)",
+      "Ksession = PrivateKeyDecrypt(recipientPrivateKey, wrappedKey)",
+      "C = AuthenticatedDecrypt(Ksession, body)",
+      "parse algorithm ID + packet fields",
+      "literal packet = Decompress(C)",
+      "message = UTF-8Decode(literal bytes)",
+    ][index],
+    input: [
+      "-----BEGIN PGP MESSAGE-----",
+      "PKESK packet + recipient private key",
+      "encrypted data packet + session key",
+      "decrypted OpenPGP packet stream",
+      "compressed literal-data packet",
+      "literal bytes",
+    ][index],
+    output: [
+      "binary OpenPGP packets",
+      "one-message session key",
+      "authenticated compressed data",
+      "algorithm + packet fields",
+      "literal-data packet",
+      "readable original message",
+    ][index],
+  }));
+  const gpgDeep = (mode === "encrypt" ? encryptDeep : decryptDeep)[animation.active];
   return (
     <section className="lab-panel">
       <SectionHeader
@@ -433,6 +790,7 @@ function GpgLab() {
         <button className={mode === "decrypt" ? "active" : ""} onClick={() => { setMode("decrypt"); animation.reset(); }}>DECRYPT</button>
       </div>
       <Pipeline stages={stages} active={animation.active} accent="orange" />
+      <DeepDive step={`${mode.toUpperCase()} / STEP ${animation.active + 1}`} {...gpgDeep} />
       <div className="gpg-packet">
         <div><span>PKESK</span><strong>Encrypted session key</strong><code>packet tag 1 · RSA / ECDH</code></div>
         <div><span>SEIPD</span><strong>Encrypted message body</strong><code>packet tag 18 · AES-256</code></div>
@@ -447,6 +805,7 @@ function BitcoinLab() {
   const [difficulty, setDifficulty] = useState(2);
   const [nonce, setNonce] = useState(0);
   const [attempts, setAttempts] = useState(0);
+  const [firstHash, setFirstHash] = useState("");
   const [currentHash, setCurrentHash] = useState("");
   const [winner, setWinner] = useState("");
   const [mining, setMining] = useState(false);
@@ -466,6 +825,7 @@ function BitcoinLab() {
     attemptsRef.current = 0;
     setNonce(0);
     setAttempts(0);
+    setFirstHash("");
     setCurrentHash("");
     setWinner("");
   }, [stop]);
@@ -486,16 +846,19 @@ function BitcoinLab() {
     const batch = async () => {
       for (let i = 0; i < 18 && miningRef.current; i++) {
         const candidate = nonceRef.current++;
-        const hash = await doubleDigest(`${header}|nonce:${candidate}`);
+        const hashPair = await doubleDigestTrace(`${header}|nonce:${candidate}`);
+        const hash = hashPair.second;
         attemptsRef.current += 1;
         if (attemptsRef.current % 6 === 0) {
           setNonce(candidate);
           setAttempts(attemptsRef.current);
+          setFirstHash(hashPair.first);
           setCurrentHash(hash);
         }
         if (hash.startsWith(target)) {
           setNonce(candidate);
           setAttempts(attemptsRef.current);
+          setFirstHash(hashPair.first);
           setCurrentHash(hash);
           setWinner(hash);
           stop();
@@ -542,6 +905,12 @@ function BitcoinLab() {
             <code>{"0".repeat(difficulty)}{"f".repeat(12 - difficulty)}…</code>
             <i style={{ width: `${Math.max(10, 100 - difficulty * 18)}%` }} />
           </div>
+          <div className="pow-trace">
+            <div><span>01 · CHANGE HEADER</span><code>nonce = {nonce.toLocaleString()} → last 4 bytes differ</code></div>
+            <div><span>02 · FIRST PASS</span><code>SHA-256(header) = {shortHex(firstHash, 18)}</code></div>
+            <div><span>03 · SECOND PASS</span><code>SHA-256(first hash bytes) = {shortHex(currentHash, 18)}</code></div>
+            <div><span>04 · COMPARE AS NUMBER</span><code>{currentHash ? `${currentHash.slice(0, difficulty + 2)}… ${currentHash.startsWith("0".repeat(difficulty)) ? "≤" : ">"} ${"0".repeat(difficulty)}ff…` : "hash ≤ target ?"}</code></div>
+          </div>
           <label className="difficulty">
             <span>DIFFICULTY <strong>{difficulty}</strong></span>
             <input type="range" min="1" max="4" value={difficulty} onChange={(e) => setDifficulty(Number(e.target.value))} />
@@ -558,9 +927,9 @@ function BitcoinLab() {
       </div>
       {winner && <div className="winning-hash"><span>✓ HASH BELOW TARGET</span><code>{winner}</code></div>}
       <div className="bitcoin-notes">
-        <article><span>01</span><h3>Bundle transactions</h3><p>Transaction hashes combine into a Merkle root, committing the block to its contents.</p></article>
-        <article><span>02</span><h3>Search the nonce</h3><p>Every nonce produces an unpredictable double SHA-256 hash. There is no useful shortcut.</p></article>
-        <article><span>03</span><h3>Broadcast + verify</h3><p>Nodes hash the header once and instantly confirm that it satisfies the target.</p></article>
+        <article><span>01</span><h3>Bundle transactions</h3><p>Pairs of transaction hashes are repeatedly double-hashed until one Merkle root commits the header to every transaction.</p></article>
+        <article><span>02</span><h3>Search the nonce</h3><p>The 32-bit nonce changes four header bytes. If its hash misses, miners also vary time or coinbase data to obtain a new Merkle root.</p></article>
+        <article><span>03</span><h3>Broadcast + verify</h3><p>Nodes independently serialize the 80-byte header, double-SHA-256 it, interpret the result as an integer, and compare it with the target.</p></article>
       </div>
       <p className="educational-note">This simulation uses a simplified header and target. It does not mine real Bitcoin or use your device for background mining.</p>
     </section>
@@ -570,10 +939,18 @@ function BitcoinLab() {
 function CaesarLab() {
   const [text, setText] = useState("ATTACK AT DAWN");
   const [shift, setShift] = useState(3);
+  const [focusedCharacter, setFocusedCharacter] = useState(0);
   const output = text.replace(/[a-z]/gi, (character) => {
     const base = character <= "Z" ? 65 : 97;
     return String.fromCharCode(((character.charCodeAt(0) - base + shift) % 26) + base);
   });
+  const letterSteps = Array.from(text).slice(0, 18).map((character, index) => {
+    if (!/[a-z]/i.test(character)) return { character, shifted: character, from: null, to: null, index };
+    const from = character.toUpperCase().charCodeAt(0) - 65;
+    const to = (from + shift) % 26;
+    return { character, shifted: String.fromCharCode(65 + to), from, to, index };
+  });
+  const focus = letterSteps[focusedCharacter] || letterSteps[0];
   return (
     <section className="lab-panel">
       <SectionHeader
@@ -588,9 +965,31 @@ function CaesarLab() {
         <div className="alphabet-row encrypted"><span>CIPHER</span><code>{"ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(shift)}{"ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(0, shift)}</code></div>
       </div>
       <div className="input-row">
-        <label><span>MESSAGE</span><input value={text} onChange={(e) => setText(e.target.value)} /></label>
+        <label><span>MESSAGE</span><input value={text} onChange={(e) => { setText(e.target.value); setFocusedCharacter(0); }} /></label>
         <label className="shift-control"><span>SHIFT / {shift}</span><input type="range" min="1" max="25" value={shift} onChange={(e) => setShift(Number(e.target.value))} /></label>
       </div>
+      <div className="character-shifts">
+        <span className="card-label">CLICK A CHARACTER TO INSPECT ITS SHIFT</span>
+        <div>
+          {letterSteps.map((item, index) => (
+            <button className={focusedCharacter === index ? "active" : ""} key={`${item.character}-${index}`} onClick={() => setFocusedCharacter(index)}>
+              <small>{item.character === " " ? "␠" : item.character}</small>
+              <b>↓</b>
+              <strong>{item.shifted === " " ? "␠" : item.shifted}</strong>
+            </button>
+          ))}
+        </div>
+      </div>
+      {focus && focus.from !== null && (
+        <DeepDive
+          step={`CHARACTER ${focus.index + 1}`}
+          title={`${focus.character.toUpperCase()} becomes ${focus.shifted}`}
+          explanation="Letters are numbered 0–25. Add the key, then take the remainder after division by 26 so Z wraps around to A. Spaces and punctuation pass through unchanged."
+          formula={`(${focus.from} + ${shift}) mod 26 = ${focus.to}`}
+          input={`${focus.character.toUpperCase()} = ${focus.from}`}
+          output={`${focus.shifted} = ${focus.to}`}
+        />
+      )}
       <div className="classic-output"><span>CIPHERTEXT</span><strong>{output}</strong></div>
     </section>
   );
