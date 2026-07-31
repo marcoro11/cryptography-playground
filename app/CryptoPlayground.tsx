@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type LabId = "sha256" | "aes" | "dh" | "rsa" | "gpg" | "bitcoin" | "caesar";
+type Depth = "concept" | "mechanics" | "trace";
 
 type Lab = {
   id: LabId;
@@ -78,6 +79,21 @@ const aesSBox = [
 ];
 
 const aesRoundKey = [0x60,0x3d,0xeb,0x10,0x15,0xca,0x71,0xbe,0x2b,0x73,0xae,0xf0,0x85,0x7d,0x77,0x81];
+const aes256Key = [
+  0x60,0x3d,0xeb,0x10,0x15,0xca,0x71,0xbe,0x2b,0x73,0xae,0xf0,0x85,0x7d,0x77,0x81,
+  0x1f,0x35,0x2c,0x07,0x3b,0x61,0x08,0xd7,0x2d,0x98,0x10,0xa3,0x09,0x14,0xdf,0xf4,
+];
+const shaConstants = [
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+];
+const shaInitial = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
 
 function bytesToHex(buffer: ArrayBuffer) {
   return Array.from(new Uint8Array(buffer))
@@ -97,6 +113,27 @@ async function doubleDigestTrace(value: string) {
   return { first: bytesToHex(firstPass), second: bytesToHex(secondPass) };
 }
 
+function hexToBytes(value: string) {
+  return new Uint8Array(value.match(/.{1,2}/g)?.map((byte) => parseInt(byte, 16)) || []);
+}
+
+async function doubleDigestBytes(value: Uint8Array) {
+  const firstPass = await crypto.subtle.digest("SHA-256", new Uint8Array(value).buffer);
+  return bytesToHex(await crypto.subtle.digest("SHA-256", firstPass));
+}
+
+function modPowSafe(base: number, exponent: number, modulus: number) {
+  let result = 1;
+  let factor = base % modulus;
+  let power = exponent;
+  while (power > 0) {
+    if (power % 2 === 1) result = (result * factor) % modulus;
+    factor = (factor * factor) % modulus;
+    power = Math.floor(power / 2);
+  }
+  return result;
+}
+
 function shortHex(value: string, size = 16) {
   if (!value) return "—";
   return `${value.slice(0, size)}…${value.slice(-8)}`;
@@ -111,6 +148,78 @@ function bytePreview(value: string) {
 
 function hex(value: number) {
   return value.toString(16).padStart(2, "0");
+}
+
+function wordHex(value: number) {
+  return (value >>> 0).toString(16).padStart(8, "0");
+}
+
+function rotr(value: number, count: number) {
+  return ((value >>> count) | (value << (32 - count))) >>> 0;
+}
+
+function buildShaTrace(value: string) {
+  const source = new TextEncoder().encode(value);
+  const totalLength = Math.ceil((source.length + 9) / 64) * 64;
+  const padded = new Uint8Array(totalLength);
+  padded.set(source);
+  padded[source.length] = 0x80;
+  let bitLength = source.length * 8;
+  for (let index = 0; index < 8; index++) {
+    padded[totalLength - 1 - index] = bitLength % 256;
+    bitLength = Math.floor(bitLength / 256);
+  }
+  const schedule = new Array<number>(64).fill(0);
+  for (let index = 0; index < 16; index++) {
+    const offset = index * 4;
+    schedule[index] = (
+      (padded[offset] << 24) |
+      (padded[offset + 1] << 16) |
+      (padded[offset + 2] << 8) |
+      padded[offset + 3]
+    ) >>> 0;
+  }
+  for (let index = 16; index < 64; index++) {
+    const x = schedule[index - 15];
+    const y = schedule[index - 2];
+    const small0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
+    const small1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+    schedule[index] = (small1 + schedule[index - 7] + small0 + schedule[index - 16]) >>> 0;
+  }
+  let [a,b,c,d,e,f,g,h] = shaInitial;
+  const rounds = [];
+  for (let index = 0; index < 64; index++) {
+    const before = [a,b,c,d,e,f,g,h];
+    const big1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    const choose = (e & f) ^ (~e & g);
+    const t1 = (h + big1 + choose + shaConstants[index] + schedule[index]) >>> 0;
+    const big0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    const majority = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (big0 + majority) >>> 0;
+    h = g; g = f; f = e; e = (d + t1) >>> 0;
+    d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    rounds.push({ before, after: [a,b,c,d,e,f,g,h], big0, big1, choose, majority, t1, t2 });
+  }
+  return { padded, schedule, rounds, blocks: totalLength / 64 };
+}
+
+function expandAes256Key(key: number[]) {
+  const words: number[][] = [];
+  for (let index = 0; index < 8; index++) words.push(key.slice(index * 4, index * 4 + 4));
+  let rcon = 1;
+  for (let index = 8; index < 60; index++) {
+    let temp = [...words[index - 1]];
+    if (index % 8 === 0) {
+      temp = [temp[1], temp[2], temp[3], temp[0]].map((value) => aesSBox[value]);
+      temp[0] ^= rcon;
+      rcon = gfMul(rcon, 2);
+    } else if (index % 8 === 4) {
+      temp = temp.map((value) => aesSBox[value]);
+    }
+    words.push(words[index - 8].map((value, byte) => value ^ temp[byte]));
+  }
+  const expanded = words.flat();
+  return Array.from({ length: 15 }, (_, index) => expanded.slice(index * 16, index * 16 + 16));
 }
 
 function gfMul(a: number, b: number) {
@@ -195,6 +304,207 @@ function CharacterBytes({ value }: { value: string }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+function DepthSwitch({ depth, onChange }: { depth: Depth; onChange: (depth: Depth) => void }) {
+  const options: Array<{ id: Depth; label: string; note: string }> = [
+    { id: "concept", label: "CONCEPT", note: "the idea" },
+    { id: "mechanics", label: "MECHANICS", note: "the operations" },
+    { id: "trace", label: "FULL TRACE", note: "every value" },
+  ];
+  return (
+    <div className="depth-switch" role="group" aria-label="Explanation depth">
+      <span>EXPLANATION DEPTH</span>
+      {options.map((option) => (
+        <button className={depth === option.id ? "active" : ""} key={option.id} onClick={() => onChange(option.id)}>
+          <strong>{option.label}</strong><small>{option.note}</small>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function ShaRoundExplorer({ value }: { value: string }) {
+  const trace = useMemo(() => buildShaTrace(value), [value]);
+  const [round, setRound] = useState(0);
+  useEffect(() => setRound(0), [value]);
+  const current = trace.rounds[round];
+  const registers = ["a","b","c","d","e","f","g","h"];
+
+  return (
+    <div className="full-trace-panel sha-round-explorer">
+      <div className="trace-title">
+        <div><span>FULL TRACE / COMPRESSION</span><h2>Open round {round} of 63.</h2></div>
+        <p>This follows the first 512-bit block. {trace.blocks > 1 ? `Your message has ${trace.blocks} blocks; later blocks begin from the prior block’s final state.` : "The whole message fits in this one block."}</p>
+      </div>
+      <div className="round-scrubber">
+        <label><span>ROUND</span><strong>{String(round).padStart(2, "0")}</strong></label>
+        <input type="range" min="0" max="63" value={round} onChange={(event) => setRound(Number(event.target.value))} />
+      </div>
+      <div className="round-operands">
+        <div><span>W[{round}] / MESSAGE WORD</span><code>0x{wordHex(trace.schedule[round])}</code></div>
+        <b>+</b>
+        <div><span>K[{round}] / ROUND CONSTANT</span><code>0x{wordHex(shaConstants[round])}</code></div>
+        <b>+</b>
+        <div><span>T₁</span><code>0x{wordHex(current.t1)}</code></div>
+        <b>/</b>
+        <div><span>T₂</span><code>0x{wordHex(current.t2)}</code></div>
+      </div>
+      <div className="register-table">
+        <span className="card-label">WORKING REGISTERS / BEFORE → AFTER</span>
+        <div>
+          {registers.map((register, index) => (
+            <article key={register}>
+              <strong>{register}</strong>
+              <code>{wordHex(current.before[index])}</code>
+              <b>↓</b>
+              <code>{wordHex(current.after[index])}</code>
+            </article>
+          ))}
+        </div>
+      </div>
+      <div className="boolean-trace">
+        <div><span>Σ₁(e)</span><code>ROTR⁶ ⊕ ROTR¹¹ ⊕ ROTR²⁵<br />= {wordHex(current.big1)}</code></div>
+        <div><span>Ch(e,f,g)</span><code>(e ∧ f) ⊕ (¬e ∧ g)<br />= {wordHex(current.choose)}</code></div>
+        <div><span>Σ₀(a)</span><code>ROTR² ⊕ ROTR¹³ ⊕ ROTR²²<br />= {wordHex(current.big0)}</code></div>
+        <div><span>Maj(a,b,c)</span><code>(a ∧ b) ⊕ (a ∧ c) ⊕ (b ∧ c)<br />= {wordHex(current.majority)}</code></div>
+      </div>
+      <div className="schedule-grid">
+        <span className="card-label">W₀…W₆₃ / SELECT A ROUND WORD</span>
+        <div>{trace.schedule.map((word, index) => <button className={round === index ? "active" : ""} onClick={() => setRound(index)} key={index}><small>{index}</small><code>{wordHex(word)}</code></button>)}</div>
+      </div>
+    </div>
+  );
+}
+
+function AesKeyExplorer() {
+  const roundKeys = useMemo(() => expandAes256Key(aes256Key), []);
+  const [round, setRound] = useState(0);
+  return (
+    <div className="full-trace-panel aes-key-explorer">
+      <div className="trace-title">
+        <div><span>FULL TRACE / AES-256 KEY SCHEDULE</span><h2>One key becomes fifteen.</h2></div>
+        <p>The 32-byte master key expands into 240 bytes: one initial key plus one key for each of fourteen rounds.</p>
+      </div>
+      <div className="key-source">
+        <span>256-BIT MASTER KEY</span>
+        <code>{aes256Key.map(hex).join(" ")}</code>
+      </div>
+      <div className="round-key-picker">
+        {roundKeys.map((_, index) => <button className={round === index ? "active" : ""} onClick={() => setRound(index)} key={index}>RK {String(index).padStart(2, "0")}</button>)}
+      </div>
+      <div className="key-inspector">
+        <div>
+          <span className="card-label">ROUND KEY {round} / 128 BITS</span>
+          <div className="byte-matrix">{roundKeys[round].map((value, index) => <code key={index}>{hex(value)}</code>)}</div>
+        </div>
+        <div>
+          <span className="card-label">HOW EXPANSION WORKS</span>
+          <code className="key-formula">word[i] = word[i−8] XOR temp</code>
+          <p>Every eighth word applies <strong>RotWord</strong>, <strong>SubWord</strong>, and a changing round constant. Halfway through each eight-word group, AES-256 applies another SubWord.</p>
+          <div className="key-legend"><span>RotWord</span><b>rotate 4 bytes</b><span>SubWord</span><b>S-box each byte</b><span>Rcon</span><b>break symmetry</b></div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RsaKeyExplorer() {
+  const p = 61;
+  const q = 53;
+  const n = p * q;
+  const phi = (p - 1) * (q - 1);
+  const e = 17;
+  const d = 2753;
+  const digestValue = 65;
+  const signature = modPowSafe(digestValue, d, n);
+  const recovered = modPowSafe(signature, e, n);
+  const exponentBits = d.toString(2);
+  let accumulator = 1;
+  const exponentTrace = Array.from(exponentBits).map((bit, index) => {
+    const squared = (accumulator * accumulator) % n;
+    accumulator = bit === "1" ? (squared * digestValue) % n : squared;
+    return { index, bit, squared, result: accumulator };
+  });
+  return (
+    <div className="full-trace-panel rsa-key-explorer">
+      <div className="trace-title">
+        <div><span>FULL TRACE / TOY RSA</span><h2>Forge the keypair.</h2></div>
+        <p>These deliberately tiny primes expose the arithmetic. Real RSA uses randomly generated primes whose product is typically 2048–4096 bits.</p>
+      </div>
+      <div className="rsa-equation-chain">
+        <div><span>CHOOSE PRIMES</span><code>p = {p.toString()}<br />q = {q.toString()}</code></div><b>→</b>
+        <div><span>MODULUS</span><code>n = p·q<br />= {n.toString()}</code></div><b>→</b>
+        <div><span>TOTIENT</span><code>φ = (p−1)(q−1)<br />= {phi.toString()}</code></div><b>→</b>
+        <div><span>KEY EXPONENTS</span><code>e = {e.toString()}<br />d = {d.toString()}</code></div>
+      </div>
+      <div className="inverse-proof">
+        <div><span className="card-label">EXTENDED EUCLIDEAN ALGORITHM / FIND d = e⁻¹ mod φ</span><code>3120 = 17 × 183 + 9<br />17 = 9 × 1 + 8<br />9 = 8 × 1 + 1<br /><strong>1 = 2 × 3120 − 367 × 17</strong><br />−367 mod 3120 = <strong>2753</strong></code></div>
+        <div><span className="card-label">KEYS</span><code>public  = (n={n.toString()}, e={e.toString()})<br />private = (n={n.toString()}, d={d.toString()})</code><p>The public key verifies. The private exponent signs and must remain secret.</p></div>
+      </div>
+      <div className="rsa-sign-proof">
+        <div><span>SIGN TOY DIGEST</span><code>s = {digestValue.toString()}^{d.toString()} mod {n.toString()}<br /><strong>s = {signature.toString()}</strong></code></div>
+        <b>→</b>
+        <div><span>VERIFY</span><code>m′ = {signature.toString()}^{e.toString()} mod {n.toString()}<br /><strong>m′ = {recovered.toString()} = m ✓</strong></code></div>
+      </div>
+      <div className="square-multiply">
+        <span className="card-label">SQUARE-AND-MULTIPLY / d = {d.toString()} = {exponentBits}₂</span>
+        <div>{exponentTrace.map((item) => <article key={item.index}><small>BIT {item.index}: {item.bit}</small><code>square → {item.squared.toString()}<br />{item.bit === "1" ? `× 65 → ${item.result}` : `keep → ${item.result}`}</code></article>)}</div>
+      </div>
+      <p className="trace-warning">Textbook RSA is shown only to expose the number theory. Secure systems hash and encode signatures with RSA-PSS; encryption uses randomized OAEP padding.</p>
+    </div>
+  );
+}
+
+function BitcoinFullTrace() {
+  const [tree, setTree] = useState<string[]>([]);
+  useEffect(() => {
+    let current = true;
+    const build = async () => {
+      const leaves = await Promise.all(["alice→bob:1.2","coinbase→miner:3.125","carol→dan:0.4","eve→frank:0.08"].map(async (transaction) => (await doubleDigestTrace(transaction)).second));
+      const left = await doubleDigestBytes(new Uint8Array([...hexToBytes(leaves[0]), ...hexToBytes(leaves[1])]));
+      const right = await doubleDigestBytes(new Uint8Array([...hexToBytes(leaves[2]), ...hexToBytes(leaves[3])]));
+      const root = await doubleDigestBytes(new Uint8Array([...hexToBytes(left), ...hexToBytes(right)]));
+      if (current) setTree([...leaves, left, right, root]);
+    };
+    build();
+    return () => { current = false; };
+  }, []);
+  const compact = 0x17034219;
+  const exponent = compact >>> 24;
+  const coefficient = compact & 0x007fffff;
+  return (
+    <div className="full-trace-panel bitcoin-full-trace">
+      <div className="trace-title">
+        <div><span>FULL TRACE / BLOCK CONSTRUCTION</span><h2>From transactions to target.</h2></div>
+        <p>A real block header is exactly 80 serialized bytes. Its Merkle root commits to the ordered transaction list without placing the transactions inside the header.</p>
+      </div>
+      <div className="merkle-lab">
+        <span className="card-label">DOUBLE-SHA-256 MERKLE TREE / SHORTENED HASHES</span>
+        <div className="merkle-level leaves">
+          {["TX₀","TX₁","TX₂","TX₃"].map((label, index) => <div key={label}><span>{label}</span><code>{shortHex(tree[index] || "", 8)}</code></div>)}
+        </div>
+        <div className="merkle-connect">╲ ╱　　　　　　　　　╲ ╱</div>
+        <div className="merkle-level branches">
+          <div><span>H(TX₀ ∥ TX₁)</span><code>{shortHex(tree[4] || "", 10)}</code></div>
+          <div><span>H(TX₂ ∥ TX₃)</span><code>{shortHex(tree[5] || "", 10)}</code></div>
+        </div>
+        <div className="merkle-connect">╲　　　　　╱</div>
+        <div className="merkle-level root"><div><span>MERKLE ROOT</span><code>{shortHex(tree[6] || "", 14)}</code></div></div>
+      </div>
+      <div className="header-serialization">
+        <span className="card-label">80-BYTE HEADER / ON-WIRE ORDER</span>
+        <div><article><span>VERSION</span><strong>4 bytes</strong><code>00000020</code></article><article><span>PREVIOUS BLOCK</span><strong>32 bytes</strong><code>little-endian hash</code></article><article><span>MERKLE ROOT</span><strong>32 bytes</strong><code>little-endian root</code></article><article><span>TIME</span><strong>4 bytes</strong><code>20 cd a9 66</code></article><article><span>nBITS</span><strong>4 bytes</strong><code>19 42 03 17</code></article><article><span>NONCE</span><strong>4 bytes</strong><code>changes each try</code></article></div>
+      </div>
+      <div className="target-decoder">
+        <div><span>COMPACT nBITS</span><code>0x{compact.toString(16)}</code></div><b>→</b>
+        <div><span>EXPONENT</span><code>0x{exponent.toString(16)} = {exponent}</code></div><b>+</b>
+        <div><span>COEFFICIENT</span><code>0x{coefficient.toString(16)}</code></div><b>→</b>
+        <div><span>FULL TARGET</span><code>{coefficient} × 256^({exponent}−3)</code></div>
+      </div>
+      <p className="trace-warning">Displayed header values are educational examples. Bitcoin hashes serialized bytes and displays many hashes in the reverse byte order from their internal representation.</p>
     </div>
   );
 }
@@ -317,7 +627,7 @@ function useAnimation(total: number) {
   };
 }
 
-function ShaLab() {
+function ShaLab({ depth }: { depth: Depth }) {
   const [input, setInput] = useState("hello, cryptographer");
   const [hash, setHash] = useState("");
   const animation = useAnimation(shaStages.length);
@@ -415,11 +725,8 @@ function ShaLab() {
         </div>
       </div>
       <Pipeline stages={shaStages} active={animation.active} />
-      <DeepDive
-        step={`STEP ${String(animation.active + 1).padStart(2, "0")}`}
-        {...shaDeep}
-      />
-      {animation.active <= 2 && <CharacterBytes value={input} />}
+      {depth !== "concept" && <DeepDive step={`STEP ${String(animation.active + 1).padStart(2, "0")}`} {...shaDeep} />}
+      {depth === "trace" && animation.active <= 2 && <CharacterBytes value={input} />}
       <div className="inspection-grid">
         <div className="inspection-card code-card">
           <span className="card-label">LIVE STATE / {shaStages[animation.active].label}</span>
@@ -439,11 +746,12 @@ function ShaLab() {
         <code>{hash}</code>
         <button onClick={() => navigator.clipboard?.writeText(hash)} aria-label="Copy digest">COPY</button>
       </div>
+      {depth === "trace" && <ShaRoundExplorer value={input} />}
     </section>
   );
 }
 
-function AesLab() {
+function AesLab({ depth }: { depth: Depth }) {
   const animation = useAnimation(aesStages.length);
   const [message, setMessage] = useState("meet at 22:00");
   const aesTrace = useMemo(() => {
@@ -517,7 +825,7 @@ function AesLab() {
         <div className="metric"><span>ROUNDS</span><strong>14</strong></div>
       </div>
       <Pipeline stages={aesStages} active={animation.active} accent="cyan" />
-      <DeepDive step={`ROUND VIEW / ${animation.active + 1}`} {...aesDeep} />
+      {depth !== "concept" && <DeepDive step={`ROUND VIEW / ${animation.active + 1}`} {...aesDeep} />}
       <div className="cipher-stage">
         <div>
           <span className="card-label">LIVE 4×4 STATE / COLUMN-MAJOR</span>
@@ -535,11 +843,12 @@ function AesLab() {
         </div>
       </div>
       <Controls {...animation} total={aesStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
+      {depth === "trace" && <AesKeyExplorer />}
     </section>
   );
 }
 
-function DiffieHellmanLab() {
+function DiffieHellmanLab({ depth }: { depth: Depth }) {
   const [alice, setAlice] = useState(6);
   const [bob, setBob] = useState(15);
   const prime = 23;
@@ -590,7 +899,7 @@ function DiffieHellmanLab() {
         <span>BOB COMPUTES Aᵇ mod p</span>
         <p>✓ SHARED SECRET MATCH</p>
       </div>
-      <div className="math-trace">
+      {depth !== "concept" && <div className="math-trace">
         <span className="card-label">FOLLOW THE MODULAR ARITHMETIC</span>
         <div>
           <article><small>PUBLIC SETUP</small><code>prime p = {prime}<br />generator g = {generator}</code><p>Everyone—including an eavesdropper—may know these values.</p></article>
@@ -598,12 +907,12 @@ function DiffieHellmanLab() {
           <article><small>BOB PUBLISHES</small><code>B = gᵇ mod p<br />B = {generator}^{bob} mod {prime} = {bobPublic}</code><p>The remainder is public; exponent b remains private.</p></article>
           <article><small>SAME DESTINATION</small><code>Bᵃ mod p = {bobPublic}^{alice} mod {prime} = {shared}<br />Aᵇ mod p = {alicePublic}^{bob} mod {prime} = {shared}</code><p>Both equal gᵃᵇ mod p without sending the secret itself.</p></article>
         </div>
-      </div>
+      </div>}
     </section>
   );
 }
 
-function RsaLab() {
+function RsaLab({ depth }: { depth: Depth }) {
   const animation = useAnimation(signaturesStages.length);
   const [tampered, setTampered] = useState(false);
   const signatureDeep = [
@@ -661,7 +970,7 @@ function RsaLab() {
         badge={tampered ? "VERIFICATION FAILED" : "SIGNATURE VALID"}
       />
       <Pipeline stages={signaturesStages} active={animation.active} accent="pink" />
-      <DeepDive step={`SIGNATURE STEP ${animation.active + 1}`} {...signatureDeep} />
+      {depth !== "concept" && <DeepDive step={`SIGNATURE STEP ${animation.active + 1}`} {...signatureDeep} />}
       <div className="signature-demo">
         <div className="signed-document">
           <span className="card-label">SIGNED PAYLOAD</span>
@@ -681,11 +990,12 @@ function RsaLab() {
         </button>
         <button className="ghost-button" onClick={animation.step}>TRACE NEXT STEP →</button>
       </div>
+      {depth === "trace" && <RsaKeyExplorer />}
     </section>
   );
 }
 
-function GpgLab() {
+function GpgLab({ depth }: { depth: Depth }) {
   const animation = useAnimation(gpgStages.length);
   const [mode, setMode] = useState<"encrypt" | "decrypt">("encrypt");
   const stages = mode === "encrypt" ? gpgStages : [...gpgStages].reverse();
@@ -790,7 +1100,7 @@ function GpgLab() {
         <button className={mode === "decrypt" ? "active" : ""} onClick={() => { setMode("decrypt"); animation.reset(); }}>DECRYPT</button>
       </div>
       <Pipeline stages={stages} active={animation.active} accent="orange" />
-      <DeepDive step={`${mode.toUpperCase()} / STEP ${animation.active + 1}`} {...gpgDeep} />
+      {depth !== "concept" && <DeepDive step={`${mode.toUpperCase()} / STEP ${animation.active + 1}`} {...gpgDeep} />}
       <div className="gpg-packet">
         <div><span>PKESK</span><strong>Encrypted session key</strong><code>packet tag 1 · RSA / ECDH</code></div>
         <div><span>SEIPD</span><strong>Encrypted message body</strong><code>packet tag 18 · AES-256</code></div>
@@ -801,7 +1111,7 @@ function GpgLab() {
   );
 }
 
-function BitcoinLab() {
+function BitcoinLab({ depth }: { depth: Depth }) {
   const [difficulty, setDifficulty] = useState(2);
   const [nonce, setNonce] = useState(0);
   const [attempts, setAttempts] = useState(0);
@@ -905,12 +1215,12 @@ function BitcoinLab() {
             <code>{"0".repeat(difficulty)}{"f".repeat(12 - difficulty)}…</code>
             <i style={{ width: `${Math.max(10, 100 - difficulty * 18)}%` }} />
           </div>
-          <div className="pow-trace">
+          {depth !== "concept" && <div className="pow-trace">
             <div><span>01 · CHANGE HEADER</span><code>nonce = {nonce.toLocaleString()} → last 4 bytes differ</code></div>
             <div><span>02 · FIRST PASS</span><code>SHA-256(header) = {shortHex(firstHash, 18)}</code></div>
             <div><span>03 · SECOND PASS</span><code>SHA-256(first hash bytes) = {shortHex(currentHash, 18)}</code></div>
             <div><span>04 · COMPARE AS NUMBER</span><code>{currentHash ? `${currentHash.slice(0, difficulty + 2)}… ${currentHash.startsWith("0".repeat(difficulty)) ? "≤" : ">"} ${"0".repeat(difficulty)}ff…` : "hash ≤ target ?"}</code></div>
-          </div>
+          </div>}
           <label className="difficulty">
             <span>DIFFICULTY <strong>{difficulty}</strong></span>
             <input type="range" min="1" max="4" value={difficulty} onChange={(e) => setDifficulty(Number(e.target.value))} />
@@ -931,12 +1241,13 @@ function BitcoinLab() {
         <article><span>02</span><h3>Search the nonce</h3><p>The 32-bit nonce changes four header bytes. If its hash misses, miners also vary time or coinbase data to obtain a new Merkle root.</p></article>
         <article><span>03</span><h3>Broadcast + verify</h3><p>Nodes independently serialize the 80-byte header, double-SHA-256 it, interpret the result as an integer, and compare it with the target.</p></article>
       </div>
+      {depth === "trace" && <BitcoinFullTrace />}
       <p className="educational-note">This simulation uses a simplified header and target. It does not mine real Bitcoin or use your device for background mining.</p>
     </section>
   );
 }
 
-function CaesarLab() {
+function CaesarLab({ depth }: { depth: Depth }) {
   const [text, setText] = useState("ATTACK AT DAWN");
   const [shift, setShift] = useState(3);
   const [focusedCharacter, setFocusedCharacter] = useState(0);
@@ -968,7 +1279,7 @@ function CaesarLab() {
         <label><span>MESSAGE</span><input value={text} onChange={(e) => { setText(e.target.value); setFocusedCharacter(0); }} /></label>
         <label className="shift-control"><span>SHIFT / {shift}</span><input type="range" min="1" max="25" value={shift} onChange={(e) => setShift(Number(e.target.value))} /></label>
       </div>
-      <div className="character-shifts">
+      {depth !== "concept" && <div className="character-shifts">
         <span className="card-label">CLICK A CHARACTER TO INSPECT ITS SHIFT</span>
         <div>
           {letterSteps.map((item, index) => (
@@ -979,8 +1290,8 @@ function CaesarLab() {
             </button>
           ))}
         </div>
-      </div>
-      {focus && focus.from !== null && (
+      </div>}
+      {depth !== "concept" && focus && focus.from !== null && (
         <DeepDive
           step={`CHARACTER ${focus.index + 1}`}
           title={`${focus.character.toUpperCase()} becomes ${focus.shifted}`}
@@ -998,17 +1309,18 @@ function CaesarLab() {
 export function CryptoPlayground() {
   const [activeLab, setActiveLab] = useState<LabId>("sha256");
   const [menuOpen, setMenuOpen] = useState(false);
+  const [depth, setDepth] = useState<Depth>("trace");
   const active = labs.find((lab) => lab.id === activeLab)!;
 
   const renderLab = () => {
     switch (activeLab) {
-      case "sha256": return <ShaLab />;
-      case "aes": return <AesLab />;
-      case "dh": return <DiffieHellmanLab />;
-      case "rsa": return <RsaLab />;
-      case "gpg": return <GpgLab />;
-      case "bitcoin": return <BitcoinLab />;
-      case "caesar": return <CaesarLab />;
+      case "sha256": return <ShaLab depth={depth} />;
+      case "aes": return <AesLab depth={depth} />;
+      case "dh": return <DiffieHellmanLab depth={depth} />;
+      case "rsa": return <RsaLab depth={depth} />;
+      case "gpg": return <GpgLab depth={depth} />;
+      case "bitcoin": return <BitcoinLab depth={depth} />;
+      case "caesar": return <CaesarLab depth={depth} />;
     }
   };
 
@@ -1045,8 +1357,9 @@ export function CryptoPlayground() {
         </div>
         <div className="topbar">
           <span>LAB / {active.family.toUpperCase()} / {active.label.toUpperCase()}</span>
-          <div><span className="topbar-dot" /> INTERACTIVE MODE</div>
+          <div><span className="topbar-dot" /> {depth.toUpperCase()} MODE</div>
         </div>
+        <DepthSwitch depth={depth} onChange={setDepth} />
         {renderLab()}
         <footer className="site-footer">
           <span>CIPHERLAB // 2026</span>
