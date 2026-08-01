@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-type LabId = "sha256" | "aes" | "dh" | "rsa" | "gpg" | "bitcoin" | "caesar";
+type LabId = "sha256" | "aes" | "chacha" | "dh" | "rsa" | "ecdsa" | "gpg" | "tls" | "bitcoin" | "caesar";
 type Depth = "concept" | "mechanics" | "trace";
 
 type Lab = {
@@ -16,11 +16,14 @@ type Lab = {
 const labs: Lab[] = [
   { id: "sha256", number: "01", label: "SHA-256", family: "Hashing", accent: "lime" },
   { id: "aes", number: "02", label: "AES-256", family: "Symmetric", accent: "cyan" },
-  { id: "dh", number: "03", label: "Diffie–Hellman", family: "Key exchange", accent: "violet" },
-  { id: "rsa", number: "04", label: "RSA / ECDSA", family: "Signatures", accent: "pink" },
-  { id: "gpg", number: "05", label: "GPG", family: "Workflow", accent: "orange" },
-  { id: "bitcoin", number: "06", label: "Bitcoin", family: "Proof of work", accent: "bitcoin" },
-  { id: "caesar", number: "07", label: "Classic ciphers", family: "Foundations", accent: "blue" },
+  { id: "chacha", number: "03", label: "ChaCha20", family: "Stream cipher", accent: "blue" },
+  { id: "dh", number: "04", label: "Diffie–Hellman", family: "Key exchange", accent: "violet" },
+  { id: "rsa", number: "05", label: "RSA", family: "Signatures", accent: "pink" },
+  { id: "ecdsa", number: "06", label: "ECDSA", family: "Elliptic curves", accent: "lime" },
+  { id: "gpg", number: "07", label: "GPG", family: "Workflow", accent: "orange" },
+  { id: "tls", number: "08", label: "TLS 1.3", family: "Secure channel", accent: "cyan" },
+  { id: "bitcoin", number: "09", label: "Bitcoin", family: "Proof of work", accent: "bitcoin" },
+  { id: "caesar", number: "10", label: "Classic ciphers", family: "Foundations", accent: "blue" },
 ];
 
 const shaStages = [
@@ -41,6 +44,25 @@ const aesStages = [
   { key: "cipher", label: "CIPHERTEXT", caption: "Encrypted" },
 ];
 
+const chachaStages = [
+  { key: "state", label: "STATE", caption: "Constants + key" },
+  { key: "column", label: "COLUMNS", caption: "4 quarter-rounds" },
+  { key: "diagonal", label: "DIAGONALS", caption: "4 quarter-rounds" },
+  { key: "rounds", label: "20 ROUNDS", caption: "10 double-rounds" },
+  { key: "keystream", label: "KEYSTREAM", caption: "Add initial state" },
+  { key: "xor", label: "XOR", caption: "Encrypt bytes" },
+];
+
+const tlsStages = [
+  { key: "client", label: "CLIENT HELLO", caption: "Versions + key share" },
+  { key: "server", label: "SERVER HELLO", caption: "Select + key share" },
+  { key: "secret", label: "ECDHE", caption: "Shared secret" },
+  { key: "keys", label: "HKDF", caption: "Handshake keys" },
+  { key: "identity", label: "CERTIFICATE", caption: "Authenticate server" },
+  { key: "finished", label: "FINISHED", caption: "Verify transcript" },
+  { key: "data", label: "APP DATA", caption: "AEAD records" },
+];
+
 const gpgStages = [
   { key: "message", label: "MESSAGE", caption: "Plaintext" },
   { key: "compress", label: "COMPRESS", caption: "Reduce patterns" },
@@ -57,6 +79,15 @@ const signaturesStages = [
   { key: "signature", label: "SIGNATURE", caption: "Attach proof" },
   { key: "public", label: "PUBLIC KEY", caption: "Verify proof" },
   { key: "valid", label: "VALID", caption: "Untampered" },
+];
+
+const ecdsaStages = [
+  { key: "key", label: "PRIVATE KEY", caption: "Scalar d" },
+  { key: "public", label: "PUBLIC POINT", caption: "Q = dG" },
+  { key: "hash", label: "HASH", caption: "Integer z" },
+  { key: "nonce", label: "NONCE POINT", caption: "R = kG" },
+  { key: "signature", label: "(r, s)", caption: "Two scalars" },
+  { key: "verify", label: "VERIFY", caption: "Rebuild point" },
 ];
 
 const aesSBox = [
@@ -132,6 +163,92 @@ function modPowSafe(base: number, exponent: number, modulus: number) {
     power = Math.floor(power / 2);
   }
   return result;
+}
+
+type CurvePoint = { x: number; y: number } | null;
+
+function modulo(value: number, modulus: number) {
+  return ((value % modulus) + modulus) % modulus;
+}
+
+function inverseMod(value: number, modulus: number) {
+  let [oldR, r] = [modulo(value, modulus), modulus];
+  let [oldS, s] = [1, 0];
+  while (r !== 0) {
+    const quotient = Math.floor(oldR / r);
+    [oldR, r] = [r, oldR - quotient * r];
+    [oldS, s] = [s, oldS - quotient * s];
+  }
+  return modulo(oldS, modulus);
+}
+
+function addCurvePoints(left: CurvePoint, right: CurvePoint, prime = 17, curveA = 2): CurvePoint {
+  if (!left) return right;
+  if (!right) return left;
+  if (left.x === right.x && modulo(left.y + right.y, prime) === 0) return null;
+  const slope = left.x === right.x && left.y === right.y
+    ? modulo((3 * left.x * left.x + curveA) * inverseMod(2 * left.y, prime), prime)
+    : modulo((right.y - left.y) * inverseMod(right.x - left.x, prime), prime);
+  const x = modulo(slope * slope - left.x - right.x, prime);
+  const y = modulo(slope * (left.x - x) - left.y, prime);
+  return { x, y };
+}
+
+function multiplyCurvePoint(scalar: number, point: CurvePoint): CurvePoint {
+  let result: CurvePoint = null;
+  let addend = point;
+  let value = scalar;
+  while (value > 0) {
+    if (value % 2 === 1) result = addCurvePoints(result, addend);
+    addend = addCurvePoints(addend, addend);
+    value = Math.floor(value / 2);
+  }
+  return result;
+}
+
+function rotl32(value: number, count: number) {
+  return ((value << count) | (value >>> (32 - count))) >>> 0;
+}
+
+function chachaQuarterRound(input: number[]) {
+  let [a,b,c,d] = input;
+  const states = [{ label: "INPUT", values: [a,b,c,d] }];
+  a = (a + b) >>> 0; d = rotl32(d ^ a, 16);
+  states.push({ label: "a += b; d ^= a; d ≪≪ 16", values: [a,b,c,d] });
+  c = (c + d) >>> 0; b = rotl32(b ^ c, 12);
+  states.push({ label: "c += d; b ^= c; b ≪≪ 12", values: [a,b,c,d] });
+  a = (a + b) >>> 0; d = rotl32(d ^ a, 8);
+  states.push({ label: "a += b; d ^= a; d ≪≪ 8", values: [a,b,c,d] });
+  c = (c + d) >>> 0; b = rotl32(b ^ c, 7);
+  states.push({ label: "c += d; b ^= c; b ≪≪ 7", values: [a,b,c,d] });
+  return states;
+}
+
+function mutateQuarterRound(state: number[], a: number, b: number, c: number, d: number) {
+  state[a] = (state[a] + state[b]) >>> 0; state[d] = rotl32(state[d] ^ state[a], 16);
+  state[c] = (state[c] + state[d]) >>> 0; state[b] = rotl32(state[b] ^ state[c], 12);
+  state[a] = (state[a] + state[b]) >>> 0; state[d] = rotl32(state[d] ^ state[a], 8);
+  state[c] = (state[c] + state[d]) >>> 0; state[b] = rotl32(state[b] ^ state[c], 7);
+}
+
+function chachaBlockTrace() {
+  const keyBytes = Array.from({ length: 32 }, (_, index) => index);
+  const keyWords = Array.from({ length: 8 }, (_, index) =>
+    keyBytes[index * 4] | (keyBytes[index * 4 + 1] << 8) | (keyBytes[index * 4 + 2] << 16) | (keyBytes[index * 4 + 3] << 24)
+  ).map((word) => word >>> 0);
+  const initial = [0x61707865,0x3320646e,0x79622d32,0x6b206574, ...keyWords, 1, 0x09000000,0x4a000000,0];
+  const working = [...initial];
+  const snapshots = [[...working]];
+  for (let round = 0; round < 10; round++) {
+    mutateQuarterRound(working, 0,4,8,12); mutateQuarterRound(working, 1,5,9,13);
+    mutateQuarterRound(working, 2,6,10,14); mutateQuarterRound(working, 3,7,11,15);
+    mutateQuarterRound(working, 0,5,10,15); mutateQuarterRound(working, 1,6,11,12);
+    mutateQuarterRound(working, 2,7,8,13); mutateQuarterRound(working, 3,4,9,14);
+    snapshots.push([...working]);
+  }
+  const finalWords = working.map((word, index) => (word + initial[index]) >>> 0);
+  const keystream = finalWords.flatMap((word) => [word & 0xff, (word >>> 8) & 0xff, (word >>> 16) & 0xff, (word >>> 24) & 0xff]);
+  return { initial, snapshots, finalWords, keystream };
 }
 
 function shortHex(value: string, size = 16) {
@@ -848,6 +965,104 @@ function AesLab({ depth }: { depth: Depth }) {
   );
 }
 
+function ChaChaLab({ depth }: { depth: Depth }) {
+  const animation = useAnimation(chachaStages.length);
+  const [message, setMessage] = useState("stream ciphers are fast");
+  const [quarterStep, setQuarterStep] = useState(0);
+  const [doubleRound, setDoubleRound] = useState(0);
+  const block = useMemo(() => chachaBlockTrace(), []);
+  const quarter = useMemo(() => chachaQuarterRound([0x11111111,0x01020304,0x9b8d6f43,0x01234567]), []);
+  const messageBytes = Array.from(new TextEncoder().encode(message));
+  const ciphertext = messageBytes.map((byte, index) => byte ^ block.keystream[index % 64]);
+  const chachaDeep = [
+    {
+      title: "Build a 4×4 matrix of 32-bit words",
+      explanation: "The state combines four fixed constants, a 256-bit key, a block counter, and a 96-bit nonce. All words are interpreted little-endian.",
+      formula: "state = constants[4] ∥ key[8] ∥ counter[1] ∥ nonce[3]",
+      input: "32-byte key + 12-byte nonce + counter 1",
+      output: "16 × 32-bit words",
+    },
+    {
+      title: "Mix the four columns",
+      explanation: "Four quarter-rounds operate on vertical word groups. Only addition modulo 2³², XOR, and fixed rotations are used.",
+      formula: "QR(0,4,8,12), QR(1,5,9,13), QR(2,6,10,14), QR(3,7,11,15)",
+      input: "four state columns",
+      output: "column-mixed state",
+    },
+    {
+      title: "Mix the four diagonals",
+      explanation: "The next four quarter-rounds cross column boundaries. Together, a column round and diagonal round form one double-round.",
+      formula: "QR(0,5,10,15), QR(1,6,11,12), QR(2,7,8,13), QR(3,4,9,14)",
+      input: "column-mixed state",
+      output: "one double-round",
+    },
+    {
+      title: "Repeat ten double-rounds",
+      explanation: "Twenty rounds spread each input bit across the entire state. There are no lookup tables, which helps implementations avoid cache-timing leakage.",
+      formula: "10 × (column round + diagonal round) = 20 rounds",
+      input: "initial working state",
+      output: "fully mixed working state",
+    },
+    {
+      title: "Add the untouched initial state",
+      explanation: "Each final working word is added to its original state word modulo 2³², then serialized little-endian into 64 keystream bytes.",
+      formula: "keystreamWord[i] = working[i] + initial[i] mod 2³²",
+      input: "mixed state + original state",
+      output: block.keystream.slice(0, 12).map(hex).join(" ") + " …",
+    },
+    {
+      title: "XOR the keystream with plaintext",
+      explanation: "XOR encrypts and decrypts: plaintext XOR keystream gives ciphertext, while ciphertext XOR the same keystream restores plaintext. A nonce must never repeat with the same key.",
+      formula: `${hex(messageBytes[0] || 0)} XOR ${hex(block.keystream[0])} = ${hex(ciphertext[0] || 0)}`,
+      input: messageBytes.slice(0, 10).map(hex).join(" "),
+      output: ciphertext.slice(0, 10).map(hex).join(" "),
+    },
+  ][animation.active];
+  const roundState = block.snapshots[doubleRound];
+
+  return (
+    <section className="lab-panel">
+      <SectionHeader
+        eyebrow="STREAM CIPHER / RFC 8439"
+        title="ChaCha20, word by word."
+        description="A fast stream cipher built from addition, XOR, and rotation. Twenty rounds turn a key, nonce, and counter into a keystream that masks the message."
+        badge="ARX CIPHER"
+      />
+      <div className="input-row">
+        <label><span>PLAINTEXT</span><input value={message} maxLength={60} onChange={(event) => setMessage(event.target.value)} /></label>
+        <div className="metric"><span>KEY</span><strong>256 bits</strong></div>
+        <div className="metric"><span>NONCE</span><strong>96 bits</strong></div>
+      </div>
+      <Pipeline stages={chachaStages} active={animation.active} accent="blue" />
+      {depth !== "concept" && <DeepDive step={`CHACHA / STEP ${animation.active + 1}`} {...chachaDeep} />}
+      <div className="quarter-round-lab">
+        <div className="quarter-header"><span>QUARTER-ROUND MICROSCOPE</span><strong>{quarter[quarterStep].label}</strong></div>
+        <div className="quarter-words">
+          {["a","b","c","d"].map((word, index) => <div key={word}><span>{word}</span><code>{wordHex(quarter[quarterStep].values[index])}</code></div>)}
+        </div>
+        <div className="quarter-controls">
+          {quarter.map((step, index) => <button className={quarterStep === index ? "active" : ""} onClick={() => setQuarterStep(index)} key={step.label}>{index === 0 ? "INPUT" : `ARX ${index}`}</button>)}
+        </div>
+        <p>Known test vector: <code>11111111 01020304 9b8d6f43 01234567</code> becomes <code>ea2a92f4 cb1cf8ce 4581472e 5881c4bb</code>.</p>
+      </div>
+      <Controls {...animation} total={chachaStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
+      <div className="stream-output"><span>CIPHERTEXT BYTES</span><code>{ciphertext.map(hex).join(" ")}</code></div>
+      {depth === "trace" && (
+        <div className="full-trace-panel chacha-full-trace">
+          <div className="trace-title"><div><span>FULL TRACE / 4×4 STATE</span><h2>Inspect every double-round.</h2></div><p>Round zero is the untouched input. Each step applies one column round and one diagonal round—two ChaCha rounds.</p></div>
+          <div className="round-scrubber"><label><span>DOUBLE-ROUND</span><strong>{doubleRound} / 10</strong></label><input type="range" min="0" max="10" value={doubleRound} onChange={(event) => setDoubleRound(Number(event.target.value))} /></div>
+          <div className="chacha-state">
+            {roundState.map((word, index) => <code className={index < 4 ? "constant" : index < 12 ? "key" : index === 12 ? "counter" : "nonce"} key={index}><small>{index}</small>{wordHex(word)}</code>)}
+          </div>
+          <div className="state-legend"><span>CONSTANTS</span><span>256-BIT KEY</span><span>COUNTER</span><span>96-BIT NONCE</span></div>
+          <div className="key-source"><span>FINAL 64-BYTE KEYSTREAM</span><code>{block.keystream.map(hex).join(" ")}</code></div>
+          <p className="trace-warning">ChaCha20 provides confidentiality. Real protocols normally use ChaCha20-Poly1305, adding an authentication tag that rejects modified ciphertext.</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function DiffieHellmanLab({ depth }: { depth: Depth }) {
   const [alice, setAlice] = useState(6);
   const [bob, setBob] = useState(15);
@@ -995,6 +1210,91 @@ function RsaLab({ depth }: { depth: Depth }) {
   );
 }
 
+function EcdsaLab({ depth }: { depth: Depth }) {
+  const animation = useAnimation(ecdsaStages.length);
+  const [privateKey, setPrivateKey] = useState(7);
+  const [nonce, setNonce] = useState(3);
+  const [hashValue, setHashValue] = useState(9);
+  const generator: CurvePoint = { x: 5, y: 1 };
+  const order = 19;
+  const publicPoint = multiplyCurvePoint(privateKey, generator);
+  const noncePoint = multiplyCurvePoint(nonce, generator);
+  const r = noncePoint ? modulo(noncePoint.x, order) : 0;
+  const s = modulo(inverseMod(nonce, order) * (hashValue + r * privateKey), order);
+  const w = s ? inverseMod(s, order) : 0;
+  const u1 = modulo(hashValue * w, order);
+  const u2 = modulo(r * w, order);
+  const verificationPoint = addCurvePoints(multiplyCurvePoint(u1, generator), multiplyCurvePoint(u2, publicPoint));
+  const valid = Boolean(r && s && verificationPoint && modulo(verificationPoint.x, order) === r);
+  const curvePoints = Array.from({ length: 17 }, (_, x) =>
+    Array.from({ length: 17 }, (_, y) => modulo(y * y - (x * x * x + 2 * x + 2), 17) === 0 ? { x, y } : null)
+  ).flat().filter(Boolean) as Array<{x:number;y:number}>;
+  const signWithHash = (z: number) => modulo(inverseMod(nonce, order) * (z + r * privateKey), order);
+  const z1 = hashValue;
+  const z2 = modulo(hashValue + 3, order);
+  const s1 = signWithHash(z1);
+  const s2 = signWithHash(z2);
+  const recoveredNonce = modulo((z1 - z2) * inverseMod(s1 - s2, order), order);
+  const recoveredKey = r ? modulo((s1 * recoveredNonce - z1) * inverseMod(r, order), order) : 0;
+  const ecdsaDeep = [
+    { title: "Choose a private scalar", explanation: "The private key is an integer d between 1 and the subgroup order n−1. It is never sent across the network.", formula: `1 ≤ d = ${privateKey} < n = ${order}`, input: "secure random scalar", output: `d = ${privateKey}` },
+    { title: "Multiply the generator point", explanation: "Repeated point addition produces public point Q. Knowing G and Q does not reveal d on a real, enormous curve—the elliptic-curve discrete logarithm problem.", formula: `Q = dG = ${privateKey} × (5,1)`, input: "d + public generator G", output: publicPoint ? `Q = (${publicPoint.x}, ${publicPoint.y})` : "point at infinity" },
+    { title: "Turn the message hash into an integer", explanation: "ECDSA signs a truncated integer derived from the message digest. Any message edit creates a different z.", formula: `z = bitsToInteger(SHA-256(message)) mod ${order}`, input: "message bytes", output: `toy z = ${hashValue}` },
+    { title: "Create a one-use nonce point", explanation: "A fresh secret nonce k is required for every signature. The x-coordinate of R becomes r.", formula: `R = kG; r = x(R) mod n`, input: `k = ${nonce}`, output: noncePoint ? `R = (${noncePoint.x}, ${noncePoint.y}); r = ${r}` : "invalid nonce point" },
+    { title: "Combine hash, key, and nonce", explanation: "The second scalar s binds the hash to the private key. The signature is only the pair (r,s); neither d nor k is included.", formula: `s = k⁻¹(z + r·d) mod n = ${inverseMod(nonce, order)}(${hashValue} + ${r}·${privateKey}) mod ${order}`, input: `z=${hashValue}, d=${privateKey}, k=${nonce}`, output: `signature = (${r}, ${s})` },
+    { title: "Reconstruct a verification point", explanation: "The verifier combines the hash, signature, generator, and public key. A valid signature recreates a point whose x-coordinate matches r.", formula: `X = (z·s⁻¹)G + (r·s⁻¹)Q; x(X) mod n ?= r`, input: `u₁=${u1}, u₂=${u2}`, output: verificationPoint ? `X=(${verificationPoint.x},${verificationPoint.y}); ${modulo(verificationPoint.x, order)} ${valid ? "=" : "≠"} ${r}` : "point at infinity" },
+  ][animation.active];
+
+  return (
+    <section className="lab-panel">
+      <SectionHeader
+        eyebrow="ELLIPTIC-CURVE SIGNATURE / TOY CURVE"
+        title="ECDSA, point by point."
+        description="Sign a message with scalar multiplication on an elliptic curve, then rebuild the proof using only the public point. Tiny numbers make the geometry visible."
+        badge={valid ? "SIGNATURE VALID" : "INVALID PARAMETERS"}
+      />
+      <div className="ecdsa-controls">
+        <label><span>PRIVATE KEY d</span><input type="range" min="1" max="18" value={privateKey} onChange={(event) => setPrivateKey(Number(event.target.value))} /><strong>{privateKey}</strong></label>
+        <label><span>ONE-USE NONCE k</span><input type="range" min="1" max="18" value={nonce} onChange={(event) => setNonce(Number(event.target.value))} /><strong>{nonce}</strong></label>
+        <label><span>MESSAGE HASH z</span><input type="range" min="1" max="18" value={hashValue} onChange={(event) => setHashValue(Number(event.target.value))} /><strong>{hashValue}</strong></label>
+      </div>
+      <Pipeline stages={ecdsaStages} active={animation.active} />
+      {depth !== "concept" && <DeepDive step={`ECDSA / STEP ${animation.active + 1}`} {...ecdsaDeep} />}
+      <div className="curve-workbench">
+        <div className="curve-plane">
+          <span className="plane-label">y² = x³ + 2x + 2 mod 17</span>
+          {curvePoints.map((point) => {
+            const labels = [
+              point.x === generator?.x && point.y === generator?.y ? "G" : "",
+              point.x === publicPoint?.x && point.y === publicPoint?.y ? "Q" : "",
+              point.x === noncePoint?.x && point.y === noncePoint?.y ? "R" : "",
+              point.x === verificationPoint?.x && point.y === verificationPoint?.y ? "X" : "",
+            ].filter(Boolean).join("");
+            return <i className={labels ? "highlight" : ""} style={{ left: `${(point.x / 16) * 88 + 6}%`, bottom: `${(point.y / 16) * 88 + 6}%` }} key={`${point.x}-${point.y}`}><b>{labels || "·"}</b><small>{point.x},{point.y}</small></i>;
+          })}
+        </div>
+        <div className="signature-ledger">
+          <div><span>CURVE</span><code>p=17, a=2, b=2<br />G=(5,1), n=19</code></div>
+          <div><span>KEYPAIR</span><code>d={privateKey}<br />Q={publicPoint ? `(${publicPoint.x},${publicPoint.y})` : "∞"}</code></div>
+          <div><span>SIGNATURE</span><code>r={r}<br />s={s}</code></div>
+          <div className={valid ? "valid" : "invalid"}><span>VERIFICATION</span><strong>{valid ? "x(X) mod n = r ✓" : "REJECT"}</strong></div>
+        </div>
+      </div>
+      <Controls {...animation} total={ecdsaStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
+      {depth === "trace" && (
+        <div className="full-trace-panel nonce-reuse">
+          <div className="trace-title"><div><span>FULL TRACE / FAILURE MODE</span><h2>Reuse k, lose d.</h2></div><p>Two different message hashes signed with the same nonce share r. Simple modular algebra then recovers both the nonce and private key.</p></div>
+          <div className="reuse-equations">
+            <div><span>SIGNATURE 1</span><code>z₁={z1}<br />(r,s₁)=({r},{s1})</code></div><div><span>SIGNATURE 2 / SAME k</span><code>z₂={z2}<br />(r,s₂)=({r},{s2})</code></div>
+            <div><span>RECOVER NONCE</span><code>k=(z₁−z₂)(s₁−s₂)⁻¹ mod n<br /><strong>k={recoveredNonce}</strong></code></div><div><span>RECOVER PRIVATE KEY</span><code>d=(s₁k−z₁)r⁻¹ mod n<br /><strong>d={recoveredKey} ✓</strong></code></div>
+          </div>
+          <p className="trace-warning">Real ECDSA uses deterministic RFC 6979 nonces or a cryptographically secure generator. This tiny-curve demonstration contains no real keys.</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function GpgLab({ depth }: { depth: Depth }) {
   const animation = useAnimation(gpgStages.length);
   const [mode, setMode] = useState<"encrypt" | "decrypt">("encrypt");
@@ -1107,6 +1407,92 @@ function GpgLab({ depth }: { depth: Depth }) {
         <div><span>MDC</span><strong>Integrity protection</strong><code>tamper detection</code></div>
       </div>
       <Controls {...animation} total={stages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
+    </section>
+  );
+}
+
+function TlsLab({ depth }: { depth: Depth }) {
+  const animation = useAnimation(tlsStages.length);
+  const [transcriptHashes, setTranscriptHashes] = useState<string[]>([]);
+  useEffect(() => {
+    let current = true;
+    const messages = [
+      "ClientHello{TLS1.3,X25519,AESGCM,ChaCha20}",
+      "ServerHello{TLS1.3,X25519,AESGCM}",
+      "EncryptedExtensions",
+      "Certificate|CertificateVerify",
+      "ServerFinished",
+      "ClientFinished",
+      "ApplicationData",
+    ];
+    Promise.all(messages.map((_, index) => digest(messages.slice(0, index + 1).join("|")))).then((values) => current && setTranscriptHashes(values));
+    return () => { current = false; };
+  }, []);
+  const tlsDeep = [
+    { title: "Offer capabilities and an ephemeral key", explanation: "The client sends supported TLS versions, cipher suites, extensions, random bytes, and an ephemeral ECDHE public key share. No application data is secure yet.", formula: "ClientHello = versions ∥ suites ∥ extensions ∥ key_share(gᵃ)", input: "browser capabilities + fresh scalar a", output: "public ClientHello bytes" },
+    { title: "Select parameters and answer with a key share", explanation: "The server chooses TLS 1.3, a cipher suite, and a compatible group, then sends its ephemeral public key. After ServerHello, the remaining handshake is encrypted.", formula: "ServerHello = selected_suite ∥ key_share(gᵇ)", input: "server choice + fresh scalar b", output: "public ServerHello bytes" },
+    { title: "Derive the same ephemeral secret", explanation: "Each side combines its private scalar with the other side’s public point. The resulting ECDHE secret is never transmitted and gives forward secrecy.", formula: "client: a(gᵇ) = server: b(gᵃ) = gᵃᵇ", input: "own private scalar + peer key share", output: "shared ECDHE secret" },
+    { title: "Feed secrets and transcript into HKDF", explanation: "HKDF-Extract concentrates entropy; HKDF-Expand-Label creates separate client/server handshake keys. The transcript hash binds keys to everything negotiated so far.", formula: "c_hs_traffic = Derive-Secret(HandshakeSecret, 'c hs traffic', Hash(transcript))", input: "ECDHE secret + transcript hash", output: "direction-specific handshake keys" },
+    { title: "Authenticate the server identity", explanation: "The certificate connects a public key to the hostname. CertificateVerify signs the handshake transcript, proving possession of the matching private key.", formula: "Verify(certPublicKey, signature, Hash(handshake context))", input: "certificate chain + transcript signature", output: "authenticated server identity" },
+    { title: "MAC the entire handshake transcript", explanation: "Each Finished message authenticates every handshake byte with a key derived from the traffic secret. A downgrade or edit produces a different verification value.", formula: "verify_data = HMAC(finished_key, Hash(transcript))", input: "finished key + current transcript", output: "peer-confirmed handshake" },
+    { title: "Switch to application traffic secrets", explanation: "Fresh client and server application keys protect records with an AEAD cipher. Sequence numbers create unique nonces; authentication tags reject modifications.", formula: "record = AEAD_Encrypt(key, nonce(sequence), plaintext, header)", input: "HTTP bytes + application key", output: "encrypted TLS record + tag" },
+  ][animation.active];
+  const flights = [
+    { from: "client", label: "ClientHello", detail: "TLS 1.3 · X25519 key share · SNI" },
+    { from: "server", label: "ServerHello", detail: "AES-128-GCM · X25519 key share" },
+    { from: "both", label: "ECDHE secret", detail: "never crosses the wire" },
+    { from: "both", label: "Handshake keys", detail: "HKDF + transcript hash" },
+    { from: "server", label: "Certificate + Verify", detail: "identity + transcript signature" },
+    { from: "both", label: "Finished", detail: "transcript MAC in both directions" },
+    { from: "both", label: "Application data", detail: "AEAD-encrypted records" },
+  ];
+  return (
+    <section className="lab-panel">
+      <SectionHeader
+        eyebrow="SECURE CHANNEL / TLS 1.3"
+        title="A secure web connection."
+        description="Watch a browser and server agree on keys, authenticate the hostname, verify the entire transcript, and finally protect application records."
+        badge="RFC 8446"
+      />
+      <Pipeline stages={tlsStages} active={animation.active} accent="cyan" />
+      {depth !== "concept" && <DeepDive step={`HANDSHAKE / STEP ${animation.active + 1}`} {...tlsDeep} />}
+      <div className="tls-handshake">
+        <div className="endpoint client"><span>C</span><strong>CLIENT</strong><small>browser</small></div>
+        <div className="flight-stack">
+          {flights.map((flight, index) => (
+            <div className={`${flight.from} ${index <= animation.active ? "active" : ""}`} key={flight.label}>
+              <span>{flight.from === "client" ? "→" : flight.from === "server" ? "←" : "↔"}</span>
+              <strong>{flight.label}</strong><small>{flight.detail}</small>
+            </div>
+          ))}
+        </div>
+        <div className="endpoint server"><span>S</span><strong>SERVER</strong><small>example.com</small></div>
+      </div>
+      <div className="tls-state">
+        <div><span>VISIBLE TO NETWORK</span><strong>{animation.active < 1 ? "ClientHello" : animation.active === 1 ? "ClientHello + ServerHello" : "record sizes + timing"}</strong></div>
+        <div><span>ENCRYPTION STATE</span><strong>{animation.active < 2 ? "plaintext handshake" : animation.active < 6 ? "handshake keys active" : "application keys active"}</strong></div>
+        <div><span>TRANSCRIPT HASH</span><code>{shortHex(transcriptHashes[animation.active] || "", 18)}</code></div>
+      </div>
+      <Controls {...animation} total={tlsStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
+      {depth === "trace" && (
+        <div className="full-trace-panel tls-key-schedule">
+          <div className="trace-title"><div><span>FULL TRACE / HKDF KEY SCHEDULE</span><h2>One handshake, many keys.</h2></div><p>TLS never uses the raw ECDHE secret directly. HKDF creates isolated secrets for each phase, direction, and purpose.</p></div>
+          <div className="secret-tree">
+            <article><span>PSK OR ZEROS</span><code>HKDF-Extract</code><strong>EARLY SECRET</strong><small>0-RTT and binder branch</small></article>
+            <b>↓ Derive-Secret("derived")</b>
+            <article><span>+ ECDHE SHARED SECRET</span><code>HKDF-Extract</code><strong>HANDSHAKE SECRET</strong><small>fresh connection entropy</small></article>
+            <div className="secret-split"><article><span>"c hs traffic"</span><strong>CLIENT HANDSHAKE TRAFFIC SECRET</strong></article><article><span>"s hs traffic"</span><strong>SERVER HANDSHAKE TRAFFIC SECRET</strong></article></div>
+            <b>↓ Derive-Secret("derived") + zeros</b>
+            <article><span>HKDF-Extract</span><code>with transcript hash</code><strong>MASTER SECRET</strong><small>root of post-handshake keys</small></article>
+            <div className="secret-split"><article><span>"c ap traffic"</span><strong>CLIENT APPLICATION SECRET</strong></article><article><span>"s ap traffic"</span><strong>SERVER APPLICATION SECRET</strong></article></div>
+          </div>
+          <div className="tls-record">
+            <span className="card-label">AEAD RECORD PROTECTION</span>
+            <div><code>nonce = static_iv XOR padded_sequence_number</code><b>+</b><code>ciphertext, tag = AEAD(key, nonce, plaintext, record_header)</code></div>
+          </div>
+          <p className="trace-warning">The lab shows a normal one-round-trip TLS 1.3 handshake. Resumption, 0-RTT, HelloRetryRequest, client certificates, and key updates add branches to this schedule.</p>
+        </div>
+      )}
     </section>
   );
 }
@@ -1316,9 +1702,12 @@ export function CryptoPlayground() {
     switch (activeLab) {
       case "sha256": return <ShaLab depth={depth} />;
       case "aes": return <AesLab depth={depth} />;
+      case "chacha": return <ChaChaLab depth={depth} />;
       case "dh": return <DiffieHellmanLab depth={depth} />;
       case "rsa": return <RsaLab depth={depth} />;
+      case "ecdsa": return <EcdsaLab depth={depth} />;
       case "gpg": return <GpgLab depth={depth} />;
+      case "tls": return <TlsLab depth={depth} />;
       case "bitcoin": return <BitcoinLab depth={depth} />;
       case "caesar": return <CaesarLab depth={depth} />;
     }
