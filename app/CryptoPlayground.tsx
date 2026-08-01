@@ -153,6 +153,20 @@ async function doubleDigestBytes(value: Uint8Array) {
   return bytesToHex(await crypto.subtle.digest("SHA-256", firstPass));
 }
 
+async function buildMerkleRoot(transactions: string[]) {
+  const leaves = await Promise.all(transactions.map(async (transaction) => (await doubleDigestTrace(transaction)).second));
+  let level = [...leaves];
+  while (level.length > 1) {
+    if (level.length % 2 === 1) level.push(level[level.length - 1]);
+    const next: string[] = [];
+    for (let index = 0; index < level.length; index += 2) {
+      next.push(await doubleDigestBytes(new Uint8Array([...hexToBytes(level[index]), ...hexToBytes(level[index + 1])])));
+    }
+    level = next;
+  }
+  return { leaves, root: level[0] || "" };
+}
+
 function modPowSafe(base: number, exponent: number, modulus: number) {
   let result = 1;
   let factor = base % modulus;
@@ -339,6 +353,36 @@ function expandAes256Key(key: number[]) {
   return Array.from({ length: 15 }, (_, index) => expanded.slice(index * 16, index * 16 + 16));
 }
 
+function xorBytes(left: number[], right: number[]) {
+  return left.map((value, index) => value ^ right[index]);
+}
+
+function aesEncryptBlock(block: number[], roundKeys: number[][]) {
+  let state = xorBytes(block, roundKeys[0]);
+  for (let round = 1; round < 14; round++) {
+    state = state.map((value) => aesSBox[value]);
+    state = shiftRows(state);
+    state = mixColumns(state);
+    state = xorBytes(state, roundKeys[round]);
+  }
+  state = state.map((value) => aesSBox[value]);
+  state = shiftRows(state);
+  return xorBytes(state, roundKeys[14]);
+}
+
+function counterBlock(seed: number, blockIndex: number) {
+  const counter = new Array(16).fill(0);
+  counter[0] = 0xc1;
+  counter[1] = 0xf3;
+  counter[11] = seed;
+  const value = blockIndex + 1;
+  counter[12] = (value >>> 24) & 0xff;
+  counter[13] = (value >>> 16) & 0xff;
+  counter[14] = (value >>> 8) & 0xff;
+  counter[15] = value & 0xff;
+  return counter;
+}
+
 function gfMul(a: number, b: number) {
   let result = 0;
   let left = a;
@@ -427,9 +471,9 @@ function CharacterBytes({ value }: { value: string }) {
 
 function DepthSwitch({ depth, onChange }: { depth: Depth; onChange: (depth: Depth) => void }) {
   const options: Array<{ id: Depth; label: string; note: string }> = [
-    { id: "concept", label: "CONCEPT", note: "the idea" },
-    { id: "mechanics", label: "MECHANICS", note: "the operations" },
-    { id: "trace", label: "FULL TRACE", note: "every value" },
+    { id: "concept", label: "GUIDED", note: "explain as I go" },
+    { id: "mechanics", label: "FREE LAB", note: "controls first" },
+    { id: "trace", label: "TRACE LAB", note: "every value" },
   ];
   return (
     <div className="depth-switch" role="group" aria-label="Explanation depth">
@@ -439,6 +483,143 @@ function DepthSwitch({ depth, onChange }: { depth: Depth; onChange: (depth: Dept
           <strong>{option.label}</strong><small>{option.note}</small>
         </button>
       ))}
+    </div>
+  );
+}
+
+function InfoTip({ children }: { children: string }) {
+  return (
+    <span className="info-tip">
+      <button type="button" aria-label={`About: ${children}`}>?</button>
+      <span role="tooltip">{children}</span>
+    </span>
+  );
+}
+
+function popcount32(value: number) {
+  let bits = value >>> 0;
+  bits = bits - ((bits >>> 1) & 0x55555555);
+  bits = (bits & 0x33333333) + ((bits >>> 2) & 0x33333333);
+  return (((bits + (bits >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+function hexHamming(left: string, right: string) {
+  if (!left || !right) return 0;
+  let distance = 0;
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    distance += popcount32(parseInt(left[index], 16) ^ parseInt(right[index], 16));
+  }
+  return distance;
+}
+
+function ShaAvalancheWorkbench({ message, onChange }: { message: string; onChange: (value: string) => void }) {
+  const [comparison, setComparison] = useState("hello, cryptographeq");
+  const [hashes, setHashes] = useState(["", ""]);
+  const [round, setRound] = useState(0);
+  useEffect(() => {
+    let current = true;
+    Promise.all([digest(message), digest(comparison)]).then((values) => current && setHashes(values));
+    return () => { current = false; };
+  }, [message, comparison]);
+  const traceA = useMemo(() => buildShaTrace(message), [message]);
+  const traceB = useMemo(() => buildShaTrace(comparison), [comparison]);
+  const distances = traceA.rounds.map((item, index) =>
+    item.after.reduce((total, word, register) => total + popcount32(word ^ traceB.rounds[index].after[register]), 0)
+  );
+  const inputBytesA = Array.from(new TextEncoder().encode(message));
+  const inputBytesB = Array.from(new TextEncoder().encode(comparison));
+  const inputDistance = inputBytesA.length === inputBytesB.length
+    ? inputBytesA.reduce((total, byte, index) => total + popcount32(byte ^ inputBytesB[index]), 0)
+    : Math.abs(inputBytesA.length - inputBytesB.length) * 8 + 1;
+  const digestDistance = hexHamming(hashes[0], hashes[1]);
+  const flipBit = (byteIndex: number, bitIndex: number) => {
+    const bytes = Array.from(new TextEncoder().encode(comparison));
+    if (byteIndex >= bytes.length || bytes[byteIndex] > 127) return;
+    bytes[byteIndex] ^= 1 << (7 - bitIndex);
+    setComparison(String.fromCharCode(...bytes));
+  };
+  return (
+    <div className="play-workbench avalanche-workbench">
+      <div className="workbench-title">
+        <div><span>LIVE EXPERIMENT 01</span><h2>Cause an avalanche.</h2></div>
+        <p>Change message B by one bit. The bars show how many of the 256 working-state bits differ after each compression round.</p>
+      </div>
+      <div className="compare-inputs">
+        <label><span>MESSAGE A <InfoTip>Baseline message. SHA-256 reads its exact UTF-8 bytes.</InfoTip></span><input value={message} maxLength={55} onChange={(event) => onChange(event.target.value)} /><code>{shortHex(hashes[0], 16)}</code></label>
+        <div className="versus">VS</div>
+        <label><span>MESSAGE B <InfoTip>Comparison message. Flip a bit below or type freely.</InfoTip></span><input value={comparison} maxLength={55} onChange={(event) => setComparison(event.target.value)} /><code>{shortHex(hashes[1], 16)}</code></label>
+      </div>
+      <div className="bit-flipper">
+        <span className="card-label">MESSAGE B / CLICK AN INPUT BIT TO FLIP IT <InfoTip>Each row is one UTF-8 byte. The leftmost button is the most significant bit.</InfoTip></span>
+        <div>{inputBytesB.slice(0, 10).map((byte, byteIndex) => <article key={byteIndex}><strong>{comparison[byteIndex] === " " ? "␠" : comparison[byteIndex] || "?"}</strong>{Array.from({length:8},(_,bitIndex)=><button onClick={() => flipBit(byteIndex, bitIndex)} key={bitIndex}>{(byte >>> (7-bitIndex)) & 1}</button>)}</article>)}</div>
+      </div>
+      <div className="avalanche-chart">
+        <div className="chart-head"><span>ROUND-BY-ROUND STATE DIFFERENCE <InfoTip>Hamming distance counts positions whose bits differ between the two 256-bit working states.</InfoTip></span><strong>ROUND {round}: {distances[round]} / 256 bits</strong></div>
+        <div className="bars">{distances.map((value,index)=><button aria-label={`Round ${index}: ${value} bits differ`} className={round===index?"active":""} onClick={()=>setRound(index)} key={index}><i style={{height:`${Math.max(2,(value/256)*100)}%`}} /></button>)}</div>
+      </div>
+      <div className="experiment-score">
+        <div><span>INPUT DIFFERENCE <InfoTip>How many input bits differ before hashing begins.</InfoTip></span><strong>{inputDistance} bit{inputDistance===1?"":"s"}</strong></div>
+        <div><span>DIGEST DIFFERENCE <InfoTip>For unrelated SHA-256 digests, about half of the 256 bits should differ.</InfoTip></span><strong>{digestDistance} / 256 bits</strong></div>
+        <div className={inputDistance===1 && digestDistance>100 ? "complete" : ""}><span>CHALLENGE</span><strong>{inputDistance===1 && digestDistance>100 ? "AVALANCHE ACHIEVED ✓" : "MAKE EXACTLY 1 INPUT BIT DIFFER"}</strong></div>
+      </div>
+    </div>
+  );
+}
+
+type AesMode = "ECB" | "CBC" | "CTR" | "GCM";
+
+function AesModesWorkbench({ message }: { message: string }) {
+  const [mode, setMode] = useState<AesMode>("CBC");
+  const [nonce, setNonce] = useState(7);
+  const [tampered, setTampered] = useState(false);
+  const keys = useMemo(() => expandAes256Key(aes256Key), []);
+  const plainBlock = Array.from(new TextEncoder().encode(message.padEnd(16, " "))).slice(0,16);
+  const plainBlocks = [plainBlock, plainBlock, plainBlock];
+  const encrypted = useMemo(() => {
+    if (mode === "ECB") return plainBlocks.map((block) => aesEncryptBlock(block, keys));
+    if (mode === "CBC") {
+      let previous = counterBlock(nonce, 0);
+      return plainBlocks.map((block) => {
+        const result = aesEncryptBlock(xorBytes(block, previous), keys);
+        previous = result;
+        return result;
+      });
+    }
+    return plainBlocks.map((block, index) => xorBytes(block, aesEncryptBlock(counterBlock(nonce, index), keys)));
+  }, [mode, nonce, message, keys]);
+  const shown = encrypted.map((block,index) => block.map((byte,byteIndex) => tampered && index===1 && byteIndex===0 ? byte ^ 0x01 : byte));
+  const sameCipherBlocks = encrypted[0].every((byte,index)=>byte===encrypted[1][index]);
+  const modeCopy: Record<AesMode,string> = {
+    ECB:"Each block is encrypted independently. Equal plaintext blocks leak visible equality.",
+    CBC:"Each plaintext block is XORed with the previous ciphertext block before AES.",
+    CTR:"AES encrypts unique counter blocks; the resulting keystream is XORed with plaintext.",
+    GCM:"GCM uses a counter-mode core plus authentication over ciphertext and associated data.",
+  };
+  const tamperCopy: Record<AesMode,string> = {
+    ECB:"One ciphertext block decrypts to garbage; other blocks survive.",
+    CBC:"The edited block decrypts to garbage and flips one bit in the next plaintext block.",
+    CTR:"Exactly the corresponding plaintext bit flips.",
+    GCM:"Authentication tag mismatch: reject the entire message.",
+  };
+  return (
+    <div className="play-workbench aes-modes-workbench">
+      <div className="workbench-title"><div><span>LIVE EXPERIMENT 02</span><h2>Make the mode matter.</h2></div><p>Three identical plaintext blocks enter real AES-256 block operations. Change the mode, nonce, or ciphertext and observe what propagates.</p></div>
+      <div className="mode-controls">
+        <div><span>BLOCK MODE <InfoTip>A mode defines how AES’s 16-byte block primitive protects messages of arbitrary length.</InfoTip></span>{(["ECB","CBC","CTR","GCM"] as AesMode[]).map((item)=><button className={mode===item?"active":""} onClick={()=>{setMode(item);setTampered(false)}} key={item}>{item}</button>)}</div>
+        <label><span>{mode==="CBC"?"IV":"NONCE"} / {nonce} <InfoTip>A public, unique starting value. Reuse can leak relationships or break authentication, depending on the mode.</InfoTip></span><input type="range" min="0" max="255" value={nonce} onChange={(event)=>setNonce(Number(event.target.value))} disabled={mode==="ECB"} /></label>
+        <button className={tampered?"tampered":""} onClick={()=>setTampered((value)=>!value)}>{tampered?"RESTORE CIPHERTEXT":"FLIP 1 CIPHERTEXT BIT"}</button>
+      </div>
+      <p className="mode-explanation">{modeCopy[mode]}</p>
+      <div className="block-flow">
+        <div className="block-row"><span>PLAIN</span>{plainBlocks.map((block,index)=><code key={index}><small>P{index}</small>{block.slice(0,6).map(hex).join(" ")}…</code>)}</div>
+        <div className="block-links"><span /><b>{mode==="ECB"?"↓ independent ↓":mode==="CBC"?"↘ chained XOR ↘":"↓ unique counter ↓"}</b><span /></div>
+        <div className="block-row cipher"><span>CIPHER</span>{shown.map((block,index)=><code className={tampered&&index===1?"changed":""} key={index}><small>C{index}</small>{block.slice(0,6).map(hex).join(" ")}…</code>)}</div>
+      </div>
+      <div className="experiment-score">
+        <div><span>EQUAL OUTPUT BLOCKS? <InfoTip>Secure modern modes hide repeated plaintext patterns.</InfoTip></span><strong>{sameCipherBlocks?"YES — PATTERN LEAK":"NO — PATTERN HIDDEN"}</strong></div>
+        <div><span>TAMPER RESULT <InfoTip>Encryption without authentication may decrypt modified data without warning.</InfoTip></span><strong>{tampered?tamperCopy[mode]:"UNCHANGED"}</strong></div>
+        <div className={mode==="GCM"&&tampered?"complete":""}><span>CHALLENGE</span><strong>{mode==="GCM"&&tampered?"TAMPERING DETECTED ✓":"FIND THE MODE THAT REJECTS EDITS"}</strong></div>
+      </div>
     </div>
   );
 }
@@ -819,6 +1000,8 @@ function ShaLab({ depth }: { depth: Depth }) {
         description="Watch a message become a fixed 256-bit fingerprint. Hashing is deterministic and one-way—it is not encryption."
         badge="NO SECRET KEY"
       />
+      <ShaAvalancheWorkbench message={input} onChange={(value) => { setInput(value); animation.reset(); }} />
+      {depth !== "mechanics" && <>
       <div className="input-row">
         <label>
           <span>MESSAGE</span>
@@ -864,6 +1047,7 @@ function ShaLab({ depth }: { depth: Depth }) {
         <button onClick={() => navigator.clipboard?.writeText(hash)} aria-label="Copy digest">COPY</button>
       </div>
       {depth === "trace" && <ShaRoundExplorer value={input} />}
+      </>}
     </section>
   );
 }
@@ -933,6 +1117,8 @@ function AesLab({ depth }: { depth: Depth }) {
         description="AES repeatedly substitutes, shifts, mixes, and combines data with round keys. The same secret unlocks what it locks."
         badge="SHARED SECRET"
       />
+      <AesModesWorkbench message={message} />
+      {depth !== "mechanics" && <>
       <div className="input-row">
         <label>
           <span>PLAINTEXT</span>
@@ -961,6 +1147,7 @@ function AesLab({ depth }: { depth: Depth }) {
       </div>
       <Controls {...animation} total={aesStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
       {depth === "trace" && <AesKeyExplorer />}
+      </>}
     </section>
   );
 }
@@ -1030,8 +1217,8 @@ function ChaChaLab({ depth }: { depth: Depth }) {
       />
       <div className="input-row">
         <label><span>PLAINTEXT</span><input value={message} maxLength={60} onChange={(event) => setMessage(event.target.value)} /></label>
-        <div className="metric"><span>KEY</span><strong>256 bits</strong></div>
-        <div className="metric"><span>NONCE</span><strong>96 bits</strong></div>
+        <div className="metric"><span>KEY <InfoTip>The 256-bit secret controlling the keystream. Never expose it.</InfoTip></span><strong>256 bits</strong></div>
+        <div className="metric"><span>NONCE <InfoTip>A public 96-bit value that must be unique for every message under the same key.</InfoTip></span><strong>96 bits</strong></div>
       </div>
       <Pipeline stages={chachaStages} active={animation.active} accent="blue" />
       {depth !== "concept" && <DeepDive step={`CHACHA / STEP ${animation.active + 1}`} {...chachaDeep} />}
@@ -1066,6 +1253,8 @@ function ChaChaLab({ depth }: { depth: Depth }) {
 function DiffieHellmanLab({ depth }: { depth: Depth }) {
   const [alice, setAlice] = useState(6);
   const [bob, setBob] = useState(15);
+  const [eveEnabled, setEveEnabled] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
   const prime = 23;
   const generator = 5;
   const modPow = (base: number, exponent: number, mod: number) => {
@@ -1076,6 +1265,15 @@ function DiffieHellmanLab({ depth }: { depth: Depth }) {
   const alicePublic = modPow(generator, alice, prime);
   const bobPublic = modPow(generator, bob, prime);
   const shared = modPow(bobPublic, alice, prime);
+  const eveLeftPrivate = 9;
+  const eveRightPrivate = 11;
+  const eveToAlice = modPow(generator, eveLeftPrivate, prime);
+  const eveToBob = modPow(generator, eveRightPrivate, prime);
+  const attackWorks = eveEnabled && !authenticated;
+  const aliceDerived = attackWorks ? modPow(eveToAlice, alice, prime) : shared;
+  const bobDerived = attackWorks ? modPow(eveToBob, bob, prime) : shared;
+  const eveWithAlice = modPow(alicePublic, eveLeftPrivate, prime);
+  const eveWithBob = modPow(bobPublic, eveRightPrivate, prime);
 
   return (
     <section className="lab-panel">
@@ -1085,6 +1283,34 @@ function DiffieHellmanLab({ depth }: { depth: Depth }) {
         description="Alice and Bob derive the same secret across a public channel. The tiny numbers below make the math visible; real systems use enormous groups or elliptic curves."
         badge="PUBLIC CHANNEL"
       />
+      <div className="play-workbench mitm-workbench">
+        <div className="workbench-title"><div><span>LIVE EXPERIMENT 03</span><h2>Put Eve in the middle.</h2></div><p>Change Alice and Bob’s secrets, intercept their public values, then add authentication and watch the attack fail.</p></div>
+        <div className="attack-controls">
+          <button className={eveEnabled?"active danger":""} onClick={()=>setEveEnabled((value)=>!value)}>{eveEnabled?"EVE IS INTERCEPTING":"ENABLE ATTACKER"}</button>
+          <button className={authenticated?"active secure":""} onClick={()=>setAuthenticated((value)=>!value)}>{authenticated?"SIGNATURES ENABLED":"ADD AUTHENTICATION"}</button>
+          <span><InfoTip>Plain Diffie–Hellman agrees on a secret but does not prove who supplied a public value. Signatures bind key shares to identities.</InfoTip></span>
+        </div>
+        <div className={`channel-lab ${attackWorks?"under-attack":""}`}>
+          <article><span>A</span><strong>ALICE</strong><label>PRIVATE a = {alice}<input type="range" min="2" max="20" value={alice} onChange={(event)=>setAlice(Number(event.target.value))} /></label><code>publishes A={alicePublic}</code></article>
+          <div className="channel-wire">
+            <div><span>{attackWorks?`A=${alicePublic} → Eve`:`A=${alicePublic} → Bob`}</span><i /></div>
+            {eveEnabled && <aside><strong>EVE</strong><small>{authenticated?"cannot forge signatures":`replaces A with ${eveToBob}, B with ${eveToAlice}`}</small></aside>}
+            <div><span>{attackWorks?`Eve → B′=${eveToAlice}`:`Alice ← B=${bobPublic}`}</span><i /></div>
+          </div>
+          <article><span>B</span><strong>BOB</strong><label>PRIVATE b = {bob}<input type="range" min="2" max="20" value={bob} onChange={(event)=>setBob(Number(event.target.value))} /></label><code>publishes B={bobPublic}</code></article>
+        </div>
+        <div className="secret-results">
+          <div><span>ALICE’S SECRET <InfoTip>Alice raises the public value she received to her private exponent.</InfoTip></span><strong>{aliceDerived}</strong></div>
+          {attackWorks && <div className="eve-secret"><span>EVE ↔ ALICE / EVE ↔ BOB</span><strong>{eveWithAlice} / {eveWithBob}</strong></div>}
+          <div><span>BOB’S SECRET <InfoTip>Bob performs the symmetrical modular exponentiation.</InfoTip></span><strong>{bobDerived}</strong></div>
+        </div>
+        <div className="experiment-score">
+          <div><span>ATTACKER</span><strong>{eveEnabled?"ON CHANNEL":"ABSENT"}</strong></div>
+          <div><span>AUTHENTICATION</span><strong>{authenticated?"SIGNED KEY SHARES":"NONE"}</strong></div>
+          <div className={eveEnabled&&authenticated?"complete":attackWorks?"failed":""}><span>RESULT</span><strong>{attackWorks?"ALICE ≠ BOB — EVE CAN RELAY":eveEnabled&&authenticated?"FORGED KEY SHARE REJECTED ✓":"ALICE = BOB"}</strong></div>
+        </div>
+      </div>
+      {depth !== "mechanics" && <>
       <div className="dh-stage">
         <article className="person-card alice">
           <span className="avatar">A</span>
@@ -1123,6 +1349,7 @@ function DiffieHellmanLab({ depth }: { depth: Depth }) {
           <article><small>SAME DESTINATION</small><code>Bᵃ mod p = {bobPublic}^{alice} mod {prime} = {shared}<br />Aᵇ mod p = {alicePublic}^{bob} mod {prime} = {shared}</code><p>Both equal gᵃᵇ mod p without sending the secret itself.</p></article>
         </div>
       </div>}
+      </>}
     </section>
   );
 }
@@ -1254,9 +1481,9 @@ function EcdsaLab({ depth }: { depth: Depth }) {
         badge={valid ? "SIGNATURE VALID" : "INVALID PARAMETERS"}
       />
       <div className="ecdsa-controls">
-        <label><span>PRIVATE KEY d</span><input type="range" min="1" max="18" value={privateKey} onChange={(event) => setPrivateKey(Number(event.target.value))} /><strong>{privateKey}</strong></label>
-        <label><span>ONE-USE NONCE k</span><input type="range" min="1" max="18" value={nonce} onChange={(event) => setNonce(Number(event.target.value))} /><strong>{nonce}</strong></label>
-        <label><span>MESSAGE HASH z</span><input type="range" min="1" max="18" value={hashValue} onChange={(event) => setHashValue(Number(event.target.value))} /><strong>{hashValue}</strong></label>
+        <label><span>PRIVATE KEY d <InfoTip>A secret scalar multiplied by the public generator point to create the public key.</InfoTip></span><input type="range" min="1" max="18" value={privateKey} onChange={(event) => setPrivateKey(Number(event.target.value))} /><strong>{privateKey}</strong></label>
+        <label><span>ONE-USE NONCE k <InfoTip>A secret per-signature scalar. Reusing it across two messages can reveal the private key.</InfoTip></span><input type="range" min="1" max="18" value={nonce} onChange={(event) => setNonce(Number(event.target.value))} /><strong>{nonce}</strong></label>
+        <label><span>MESSAGE HASH z <InfoTip>The message digest interpreted as an integer for the signature equation.</InfoTip></span><input type="range" min="1" max="18" value={hashValue} onChange={(event) => setHashValue(Number(event.target.value))} /><strong>{hashValue}</strong></label>
       </div>
       <Pipeline stages={ecdsaStages} active={animation.active} />
       {depth !== "concept" && <DeepDive step={`ECDSA / STEP ${animation.active + 1}`} {...ecdsaDeep} />}
@@ -1471,7 +1698,7 @@ function TlsLab({ depth }: { depth: Depth }) {
       <div className="tls-state">
         <div><span>VISIBLE TO NETWORK</span><strong>{animation.active < 1 ? "ClientHello" : animation.active === 1 ? "ClientHello + ServerHello" : "record sizes + timing"}</strong></div>
         <div><span>ENCRYPTION STATE</span><strong>{animation.active < 2 ? "plaintext handshake" : animation.active < 6 ? "handshake keys active" : "application keys active"}</strong></div>
-        <div><span>TRANSCRIPT HASH</span><code>{shortHex(transcriptHashes[animation.active] || "", 18)}</code></div>
+        <div><span>TRANSCRIPT HASH <InfoTip>A running hash of handshake messages. It binds keys and authentication to the exact negotiation.</InfoTip></span><code>{shortHex(transcriptHashes[animation.active] || "", 18)}</code></div>
       </div>
       <Controls {...animation} total={tlsStages.length} onToggle={animation.toggle} onStep={animation.step} onReset={animation.reset} />
       {depth === "trace" && (
@@ -1494,6 +1721,56 @@ function TlsLab({ depth }: { depth: Depth }) {
         </div>
       )}
     </section>
+  );
+}
+
+function BitcoinBlockWorkbench() {
+  const [transactions, setTransactions] = useState([
+    "coinbase → miner : 3.125 BTC",
+    "alice → bob : 0.420 BTC",
+    "carol → dan : 1.050 BTC",
+    "eve → frank : 0.080 BTC",
+  ]);
+  const [tree, setTree] = useState<{leaves:string[];root:string}>({leaves:[],root:""});
+  const [baselineRoot, setBaselineRoot] = useState("");
+  useEffect(() => {
+    let current = true;
+    buildMerkleRoot(transactions).then((value) => {
+      if (!current) return;
+      setTree(value);
+      setBaselineRoot((existing)=>existing || value.root);
+    });
+    return () => { current = false; };
+  }, [transactions]);
+  const updateTransaction = (index:number, value:string) => setTransactions((items)=>items.map((item,itemIndex)=>itemIndex===index?value:item));
+  const move = (index:number, direction:-1|1) => {
+    const target=index+direction;
+    if(target<0||target>=transactions.length)return;
+    setTransactions((items)=>{const next=[...items];[next[index],next[target]]=[next[target],next[index]];return next});
+  };
+  const changed = Boolean(tree.root && baselineRoot && tree.root !== baselineRoot);
+  return (
+    <div className="play-workbench block-builder-workbench">
+      <div className="workbench-title"><div><span>LIVE EXPERIMENT 04</span><h2>Build the candidate block.</h2></div><p>Edit or reorder transactions. Every change recalculates transaction IDs and the double-SHA-256 Merkle root that miners place in the block header.</p></div>
+      <div className="transaction-builder">
+        <div className="transaction-list">
+          <span className="card-label">ORDERED TRANSACTIONS <InfoTip>A Bitcoin block commits to both transaction contents and their order.</InfoTip></span>
+          {transactions.map((transaction,index)=><article key={index}><span>TX {index}</span><input value={transaction} onChange={(event)=>updateTransaction(index,event.target.value)} /><div><button disabled={index===0} onClick={()=>move(index,-1)}>↑</button><button disabled={index===transactions.length-1} onClick={()=>move(index,1)}>↓</button></div></article>)}
+          <button className="add-transaction" disabled={transactions.length>=6} onClick={()=>setTransactions((items)=>[...items,`new sender → recipient : 0.010 BTC`])}>＋ ADD TRANSACTION</button>
+        </div>
+        <div className="merkle-live">
+          <span className="card-label">LIVE MERKLE COMMITMENT <InfoTip>Transaction IDs are paired and double-hashed repeatedly. An odd final item is duplicated at that level.</InfoTip></span>
+          <div className="leaf-chips">{tree.leaves.map((leaf,index)=><code key={index}>TX{index}<small>{shortHex(leaf,8)}</small></code>)}</div>
+          <b>pair + SHA-256d ↑</b>
+          <div className="live-root"><span>MERKLE ROOT</span><code>{shortHex(tree.root,20)}</code></div>
+        </div>
+      </div>
+      <div className="experiment-score">
+        <div><span>TRANSACTIONS</span><strong>{transactions.length}</strong></div>
+        <div><span>HEADER COMMITMENT <InfoTip>The header stores only the Merkle root, not the full transactions.</InfoTip></span><strong>{shortHex(tree.root,10)}</strong></div>
+        <div className={changed?"complete":""}><span>CHALLENGE</span><strong>{changed?"ROOT CHANGED ✓":"EDIT OR REORDER A TRANSACTION"}</strong></div>
+      </div>
+    </div>
   );
 }
 
@@ -1574,6 +1851,7 @@ function BitcoinLab({ depth }: { depth: Depth }) {
         description="Miners vary a nonce and double-hash the block header until the result falls below a network target. Finding it is hard; checking it is easy."
         badge="SHA-256d"
       />
+      <BitcoinBlockWorkbench />
       <div className="bitcoin-grid">
         <div className="block-card">
           <div className="block-top">
@@ -1584,9 +1862,9 @@ function BitcoinLab({ depth }: { depth: Depth }) {
           <dl>
             <div><dt>VERSION</dt><dd>0x20000000</dd></div>
             <div><dt>PREVIOUS HASH</dt><dd>000000…21f4d</dd></div>
-            <div><dt>MERKLE ROOT</dt><dd>e3b0c4…b855</dd></div>
+            <div><dt>MERKLE ROOT <InfoTip>A single hash committing the block header to every ordered transaction.</InfoTip></dt><dd>live above</dd></div>
             <div><dt>TIMESTAMP</dt><dd>1722463200</dd></div>
-            <div><dt>NONCE</dt><dd className="nonce">{nonce.toLocaleString()}</dd></div>
+            <div><dt>NONCE <InfoTip>A 32-bit field miners vary to produce a different block-header hash.</InfoTip></dt><dd className="nonce">{nonce.toLocaleString()}</dd></div>
           </dl>
         </div>
         <div className="mining-machine">
@@ -1597,7 +1875,7 @@ function BitcoinLab({ depth }: { depth: Depth }) {
             <div className={winner ? "hash-winner" : ""}><span>BLOCK HASH</span><code>{shortHex(currentHash, 22)}</code></div>
           </div>
           <div className="target-meter">
-            <span>DEMO TARGET</span>
+            <span>DEMO TARGET <InfoTip>The maximum numeric hash accepted by this experiment. More leading zeroes make success rarer.</InfoTip></span>
             <code>{"0".repeat(difficulty)}{"f".repeat(12 - difficulty)}…</code>
             <i style={{ width: `${Math.max(10, 100 - difficulty * 18)}%` }} />
           </div>
@@ -1608,7 +1886,7 @@ function BitcoinLab({ depth }: { depth: Depth }) {
             <div><span>04 · COMPARE AS NUMBER</span><code>{currentHash ? `${currentHash.slice(0, difficulty + 2)}… ${currentHash.startsWith("0".repeat(difficulty)) ? "≤" : ">"} ${"0".repeat(difficulty)}ff…` : "hash ≤ target ?"}</code></div>
           </div>}
           <label className="difficulty">
-            <span>DIFFICULTY <strong>{difficulty}</strong></span>
+            <span>DIFFICULTY <InfoTip>This demo translates difficulty into required leading hexadecimal zeroes; Bitcoin uses a full 256-bit target.</InfoTip><strong>{difficulty}</strong></span>
             <input type="range" min="1" max="4" value={difficulty} onChange={(e) => setDifficulty(Number(e.target.value))} />
             <small>Require {difficulty} leading hexadecimal zero{difficulty > 1 ? "es" : ""}. This is intentionally tiny.</small>
           </label>
@@ -1695,7 +1973,7 @@ function CaesarLab({ depth }: { depth: Depth }) {
 export function CryptoPlayground() {
   const [activeLab, setActiveLab] = useState<LabId>("sha256");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [depth, setDepth] = useState<Depth>("trace");
+  const [depth, setDepth] = useState<Depth>("mechanics");
   const active = labs.find((lab) => lab.id === activeLab)!;
 
   const renderLab = () => {
